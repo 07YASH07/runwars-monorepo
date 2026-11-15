@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { Avatar, Button, Card, Container, Grid, Notice, Section, StatTile, buttonClass, colors } from '@strideclash/ui';
 import { useAuth } from '../portal/auth';
+import { ReportControl } from '../portal/ReportControl';
 import { api, safeImageUrl } from '../api';
 import type { PlayerProfile } from '../api';
 import { useApi } from '../useApi';
@@ -84,6 +85,9 @@ function PlayerView({ data }: { data: PlayerProfile }) {
           </div>
         </div>
         {user.bio && <p className="player__bio">{user.bio}</p>}
+        <div className="player__report">
+          <ReportControl targetType="user" targetId={user.id} ownerId={user.id} />
+        </div>
 
         <Grid min={150} className="player__stats">
           <StatTile label="Distance" value={formatKm(stats.total_distance)} color={colors.secondary} />

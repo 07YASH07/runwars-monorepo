@@ -8,6 +8,7 @@ import { PlayerLink } from '../components/shared';
 import { formatArea, formatCount, formatRelative, safeColor } from '../format';
 import { usePortal } from './auth';
 import type { Comment } from './portalApi';
+import { ReportControl } from './ReportControl';
 
 const PAGE_SIZE = 10;
 const POST_MAX = 2000;
@@ -223,6 +224,7 @@ function InteractivePost({
             )}
           </div>
           {error && <p className="sc-field-error" role="alert">{error}</p>}
+          <ReportControl targetType="post" targetId={post.id} ownerId={post.user_id} />
           {showComments && (
             <Comments
               postId={post.id}
@@ -301,6 +303,7 @@ function Comments({
                 <PlayerLink id={c.user_id} name={c.user_name} />{' '}
                 <span className="muted small">{formatRelative(c.created_at)}</span>
                 <p className="comment__body">{c.content}</p>
+                <ReportControl targetType="comment" targetId={String(c.id)} ownerId={c.user_id} />
               </div>
               {(c.user_id === user.id || postOwnerId === user.id) && (
                 <Button variant="ghost" size="sm" onClick={() => del(c.id)} aria-label="Delete comment">

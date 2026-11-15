@@ -34,6 +34,9 @@ import { createGameplayRecords, type ZoneSnapshot } from './gameplay/records';
 import { verifyRoute, boundsOf, type VerificationResult } from './gameplay/verification';
 import { registerGameplayAdminRoutes } from './admin/gameplayRoutes';
 import { registerBattleRoutes } from './routes/battles';
+import { createModerationSchema } from './moderation/schema';
+import { registerModerationRoutes } from './admin/moderationRoutes';
+import { registerReportRoutes } from './routes/reports';
 import {
   LivePlayerState,
   Territory,
@@ -1010,6 +1013,11 @@ registerGameplayAdminRoutes(app, {
   },
 });
 registerBattleRoutes(app, { pool, requireAuth, schema: gameplaySchema });
+
+// Reports and content moderation (Phase 7; needs migrate-v9-moderation.sql).
+const moderationSchema = createModerationSchema(pool);
+registerReportRoutes(app, { pool, requireAuth, schema: moderationSchema });
+registerModerationRoutes(app, { pool, guard: adminGuard, schema: moderationSchema, feedChanged: () => io.emit('feed:updated') });
 
 // --- Phase 2: Social REST Routes ---
 

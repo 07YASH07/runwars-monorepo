@@ -162,6 +162,7 @@ export default function Settings() {
           >
             Log out
           </Button>
+          <Link to="/app/reports">My reports</Link>
           <Link to="/delete-account">Delete your account</Link>
         </div>
       </Card>

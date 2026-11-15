@@ -846,3 +846,29 @@ main:focus {
 .verification {
   display: inline-flex;
 }
+
+/* Reports */
+.report-toggle {
+  color: var(--sc-text-muted);
+  font-weight: 600;
+}
+
+.report-form {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius-sm);
+  background: var(--sc-bg-surface);
+  display: grid;
+  gap: 6px;
+  max-width: 480px;
+}
+
+.report-done {
+  color: var(--sc-text-secondary);
+  margin: 6px 0 0;
+}
+
+.player__report {
+  margin-top: 8px;
+}

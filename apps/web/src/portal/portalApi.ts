@@ -57,6 +57,23 @@ export interface Battle {
   can_dispute: boolean;
 }
 
+export type ReportTarget = 'post' | 'comment' | 'user';
+
+export interface MyReport {
+  id: number;
+  target_type: ReportTarget;
+  target_id: string;
+  reason: string;
+  status: 'open' | 'actioned' | 'dismissed';
+  created_at: string;
+  resolved_at: string | null;
+  excerpt: string;
+}
+
+export interface ReportPage extends Page<MyReport> {
+  available: boolean;
+}
+
 export interface BattlePage extends Page<Battle> {
   available: boolean;
 }
@@ -170,6 +187,10 @@ export function portalApi(token: string) {
       request<BattlePage>('GET', `/api/me/battles${q(cursor, limit)}`, { token, signal }),
     dispute: (battleId: number, reason: string) =>
       request<{ dispute_status: string }>('POST', `/api/battles/${battleId}/dispute`, { token, body: { reason } }),
+    report: (targetType: ReportTarget, targetId: string, reason: string, details: string) =>
+      request<{ id: number; status: string }>('POST', '/api/reports', { token, body: { targetType, targetId, reason, details } }),
+    myReports: (cursor: string | null, limit = 20, signal?: AbortSignal) =>
+      request<ReportPage>('GET', `/api/me/reports${q(cursor, limit)}`, { token, signal }),
     updateProfile: (body: { displayName?: string; bio?: string; characterType?: string; color?: string }) =>
       request<{ success: boolean }>('POST', '/api/profile/update', { token, body }),
   };

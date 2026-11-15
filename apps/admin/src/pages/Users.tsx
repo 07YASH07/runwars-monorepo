@@ -290,10 +290,11 @@ function UserPanel({
           </>
         )}
       </dl>
-      {(can('runs.review') || can('battles.read')) && (
+      {(can('runs.review') || can('battles.read') || can('content.moderate')) && (
         <p className="small panel-links">
           {can('runs.review') && <Link to={`/activities?status=all&user=${encodeURIComponent(u.id)}`}>Review activities</Link>}
           {can('battles.read') && <Link to={`/battles?dispute=any&player=${encodeURIComponent(u.id)}`}>Battles</Link>}
+          {can('content.moderate') && <Link to={`/moderation?tab=history&owner=${encodeURIComponent(u.id)}`}>Moderation history</Link>}
         </p>
       )}
       <Grid min={120} className="panel-stats">

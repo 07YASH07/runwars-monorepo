@@ -1216,3 +1216,205 @@ t6('admin zones: deleting a zone writes history in the same transaction', async 
   const last = (await sql(`SELECT event, actor_id FROM territory_captures WHERE territory_id = $1 ORDER BY id DESC LIMIT 1`, [duel.xZone.id]))[0];
   assert.deepEqual([last.event, last.actor_id], ['removed_by_admin', staff.admin.id]);
 });
+
+// ─── Phase 7: reports and moderation ──────────────────────────────────────────
+
+const V9 = !process.env.SKIP_V9;
+const t7 = (name, fn) => test(name, { skip: !V9 && 'migrate-v9 not applied in this run' }, fn);
+const mod7 = {};
+
+async function postAs(acct, content) {
+  const r = await api('POST', '/api/posts', { token: acct.userToken, body: { content } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return String(r.body.id);
+}
+async function commentAs(acct, postId, content) {
+  const r = await api('POST', `/api/posts/${postId}/comments`, { token: acct.userToken, body: { content } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return String(r.body.id);
+}
+const report = (acct, body) => api('POST', '/api/reports', { token: acct.userToken, body });
+
+t7('reports: players can report posts, comments and profiles once, with validation', async () => {
+  mod7.author = await makePlayer('author7');
+  mod7.r1 = await makePlayer('reporter1');
+  mod7.r2 = await makePlayer('reporter2');
+  mod7.r3 = await makePlayer('reporter3');
+  mod7.post = await postAs(mod7.author, 'Buy cheap coins at spam.example!!!');
+  mod7.comment = await commentAs(mod7.author, mod7.post, 'More spam in a comment');
+  await commentAs(mod7.r1, mod7.post, 'This is spam');
+  await api('POST', `/api/posts/${mod7.post}/like`, { token: mod7.r2.userToken });
+
+  assert.equal((await api('POST', '/api/reports', { body: { targetType: 'post', targetId: mod7.post, reason: 'spam' } })).status, 401);
+  const ok = await report(mod7.r1, { targetType: 'post', targetId: mod7.post, reason: 'spam', details: 'Advertising' });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal(ok.body.status, 'open');
+  assert.equal((await report(mod7.r1, { targetType: 'post', targetId: mod7.post, reason: 'spam' })).body.code, 'ALREADY_REPORTED');
+  assert.equal((await report(mod7.author, { targetType: 'post', targetId: mod7.post, reason: 'spam' })).body.code, 'OWN_CONTENT');
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: mod7.post, reason: 'boring' })).status, 400);
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: mod7.post, reason: 'other' })).status, 400, '"other" needs details');
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: '99999999', reason: 'spam' })).status, 404);
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: 'ann_1', reason: 'spam' })).status, 400, 'announcements are not reportable');
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: mod7.post, reason: 'harassment' })).status, 201);
+  assert.equal((await report(mod7.r3, { targetType: 'post', targetId: mod7.post, reason: 'spam' })).status, 201);
+  assert.equal((await report(mod7.r1, { targetType: 'comment', targetId: mod7.comment, reason: 'spam' })).status, 201);
+  assert.equal((await report(mod7.r1, { targetType: 'user', targetId: mod7.author.id, reason: 'impersonation', details: 'Pretends to be staff' })).status, 201);
+  const [snap] = await sql(`SELECT content_snapshot, target_owner_id FROM reports WHERE reporter_id = $1 AND target_type = 'post'`, [mod7.r1.id]);
+  assert.equal(snap.content_snapshot.content, 'Buy cheap coins at spam.example!!!', 'reported copy stored');
+  assert.equal(snap.target_owner_id, mod7.author.id);
+  const mine = await api('GET', '/api/me/reports', { token: mod7.r1.userToken });
+  assert.equal(mine.body.available, true);
+  assert.equal(mine.body.items.length, 3, 'only my own reports');
+  assert.ok(mine.body.items.every(r => r.status === 'open' && r.resolved_by === undefined));
+});
+
+t7('reports: 20 per hour per player', async () => {
+  const spammer = await makePlayer('mass-reporter');
+  await sql(`INSERT INTO reports (reporter_id, target_type, target_id, reason, status) SELECT $1, 'user', 'x' || g, 'spam', 'dismissed' FROM generate_series(1, 20) g`, [spammer.id]);
+  assert.equal((await report(spammer, { targetType: 'post', targetId: mod7.post, reason: 'spam' })).status, 429);
+});
+
+t7('reports: the reported copy survives when the author deletes the post', async () => {
+  const p = await postAs(mod7.author, 'Something nasty, deleted soon');
+  assert.equal((await report(mod7.r2, { targetType: 'post', targetId: p, reason: 'hate' })).status, 201);
+  assert.equal((await api('DELETE', `/api/posts/${p}`, { token: mod7.author.userToken })).status, 200);
+  const [r] = await sql(`SELECT status, content_snapshot FROM reports WHERE target_type = 'post' AND target_id = $1`, [p]);
+  assert.equal(r.status, 'open');
+  assert.equal(r.content_snapshot.content, 'Something nasty, deleted soon');
+  mod7.deletedPost = p;
+});
+
+t7('moderation: queue needs content.moderate and groups reports by item', async () => {
+  for (const role of ['moderator', 'admin']) staff[role].adminToken = (await adminLogin(staff[role])).body.token;
+  for (const role of ['analyst', 'support']) assert.equal((await api('GET', '/api/admin/moderation/queue', as(role))).status, 403, role);
+  const q = await api('GET', '/api/admin/moderation/queue', as('moderator'));
+  assert.equal(q.status, 200);
+  const top = q.body.items[0];
+  assert.deepEqual([top.target_type, top.target_id, top.reports, top.reporters], ['post', mod7.post, 3, 3], 'most-reported first');
+  assert.deepEqual(top.reasons.sort(), ['harassment', 'spam']);
+  assert.ok(q.body.counts.post >= 2 && q.body.counts.comment >= 1 && q.body.counts.user >= 1);
+  const posts = await api('GET', '/api/admin/moderation/queue?type=comment', as('moderator'));
+  assert.ok(posts.body.items.every(i => i.target_type === 'comment'));
+});
+
+t7('moderation: item view shows live content, every report and the author', async () => {
+  const r = await api('GET', `/api/admin/moderation/item?type=post&id=${mod7.post}`, as('moderator'));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.live.content, 'Buy cheap coins at spam.example!!!');
+  assert.equal(r.body.live.comments, 2);
+  assert.equal(r.body.reports.length, 3);
+  assert.ok(r.body.reports.every(x => x.reporter_name));
+  assert.equal(r.body.author.id, mod7.author.id);
+  assert.equal(r.body.author.open_reports_against >= 4, true);
+  assert.deepEqual(r.body.allowedActions, ['remove', 'dismiss']);
+  assert.equal(r.body.canAct, true);
+  const u = await api('GET', `/api/admin/moderation/item?type=user&id=${mod7.author.id}`, as('moderator'));
+  assert.ok(!JSON.stringify(u.body).includes('data:image'), 'no inline images sent');
+  assert.equal((await api('GET', `/api/admin/moderation/item?type=post&id=abc`, as('moderator'))).status, 400);
+});
+
+t7('moderation: removing a post keeps a full copy, resolves its reports and is audited', async () => {
+  assert.equal((await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: mod7.post, action: 'remove' } })).status, 400, 'reason required');
+  assert.equal((await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'user', targetId: mod7.author.id, action: 'remove', reason: 'nope' } })).status, 400, 'not an action for users');
+  const r = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: mod7.post, action: 'remove', reason: 'Commercial spam' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.reportsResolved, 3);
+  mod7.removeAction = r.body.actionId;
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM posts WHERE id = $1', [mod7.post]))[0].n, 0);
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM comments WHERE post_id = $1', [mod7.post]))[0].n, 0);
+  const feed = await api('GET', '/api/feed?limit=100');
+  assert.ok(!feed.body.some(p => p.id === mod7.post), 'gone from the feed');
+  const reps = await sql(`SELECT status, action_id FROM reports WHERE target_type = 'post' AND target_id = $1`, [mod7.post]);
+  assert.ok(reps.every(x => x.status === 'actioned' && Number(x.action_id) === mod7.removeAction));
+  const cRep = await sql(`SELECT status FROM reports WHERE target_type = 'comment' AND target_id = $1`, [mod7.comment]);
+  assert.equal(cRep[0].status, 'actioned', 'reports on the removed post’s comments are resolved too');
+  const [m] = await sql(`SELECT action, snapshot, report_ids FROM moderation_actions WHERE id = $1`, [mod7.removeAction]);
+  assert.equal(m.action, 'remove_post');
+  assert.equal(m.snapshot.post.content, 'Buy cheap coins at spam.example!!!');
+  assert.equal(m.snapshot.comments.length, 2);
+  assert.equal(m.snapshot.likes.length, 1);
+  assert.equal(m.report_ids.length, 3);
+  const [audit] = await sql(`SELECT actor_id, reason FROM admin_audit_log WHERE action = 'moderation.remove_post' AND target_id = $1`, [mod7.post]);
+  assert.deepEqual([audit.actor_id, audit.reason], [staff.moderator.id, 'Commercial spam']);
+  const mine = await api('GET', '/api/me/reports', { token: mod7.r1.userToken });
+  assert.equal(mine.body.items.find(x => x.target_id === mod7.post).status, 'actioned', 'reporter sees the outcome');
+});
+
+t7('moderation: restore brings the post back with its comments and likes, once', async () => {
+  const r = await api('POST', `/api/admin/moderation/actions/${mod7.removeAction}/restore`, { ...as('moderator'), body: { reason: 'Mistaken removal' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const [p] = await sql(`SELECT p.content, (SELECT COUNT(*) FROM comments WHERE post_id = p.id)::int c, (SELECT COUNT(*) FROM likes WHERE post_id = p.id)::int l FROM posts p WHERE p.id = $1`, [mod7.post]);
+  assert.deepEqual([p.content, p.c, p.l], ['Buy cheap coins at spam.example!!!', 2, 1]);
+  assert.equal((await api('POST', `/api/admin/moderation/actions/${mod7.removeAction}/restore`, { ...as('moderator'), body: { reason: 'again' } })).body.code, 'ALREADY_RESTORED');
+  let blocked = false;
+  try { await sql(`DELETE FROM moderation_actions WHERE id = $1`, [mod7.removeAction]); } catch (e) { blocked = /append-only/.test(e.message); }
+  assert.ok(blocked, 'moderation history is append-only');
+});
+
+t7('moderation: comments and profile fields can be removed and restored', async () => {
+  const c = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'comment', targetId: mod7.comment, action: 'remove', reason: 'Spam comment' } });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM comments WHERE id = $1', [mod7.comment]))[0].n, 0);
+  assert.equal((await api('POST', `/api/admin/moderation/actions/${c.body.actionId}/restore`, { ...as('moderator'), body: { reason: 'Restore comment' } })).status, 200);
+  assert.equal((await sql('SELECT content FROM comments WHERE id = $1', [mod7.comment]))[0].content, 'More spam in a comment');
+
+  await sql(`UPDATE users SET bio = 'Official StrideClash staff (not really)', display_name = 'StrideClash Support' WHERE id = $1`, [mod7.author.id]);
+  const bio = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'user', targetId: mod7.author.id, action: 'clear_bio', reason: 'Impersonation' } });
+  assert.equal(bio.status, 200);
+  const name = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'user', targetId: mod7.author.id, action: 'reset_name', reason: 'Impersonation' } });
+  assert.equal(name.status, 200);
+  let [u] = await sql('SELECT bio, display_name FROM users WHERE id = $1', [mod7.author.id]);
+  assert.deepEqual([u.bio, u.display_name], [null, 'Runner']);
+  assert.equal((await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'user', targetId: mod7.author.id, action: 'clear_avatar', reason: 'none set' } })).body.code, 'UNCHANGED');
+  assert.equal((await api('POST', `/api/admin/moderation/actions/${bio.body.actionId}/restore`, { ...as('moderator'), body: { reason: 'Appeal accepted' } })).status, 200);
+  [u] = await sql('SELECT bio FROM users WHERE id = $1', [mod7.author.id]);
+  assert.equal(u.bio, 'Official StrideClash staff (not really)');
+  const userReports = await sql(`SELECT status FROM reports WHERE target_type = 'user' AND target_id = $1`, [mod7.author.id]);
+  assert.ok(userReports.every(r => r.status === 'actioned'));
+});
+
+t7('moderation: dismissing, deleted content, and rank rules', async () => {
+  const gone = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: mod7.deletedPost, action: 'remove', reason: 'x'.repeat(5) } });
+  assert.equal(gone.body.code, 'GONE');
+  const dis = await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: mod7.deletedPost, action: 'dismiss', reason: 'Author already deleted it' } });
+  assert.equal(dis.status, 200);
+  assert.equal((await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: mod7.deletedPost, action: 'dismiss', reason: 'again' } })).body.code, 'NOTHING_OPEN');
+  assert.equal((await api('GET', '/api/me/reports', { token: mod7.r2.userToken })).body.items.find(r => r.target_id === mod7.deletedPost).status, 'dismissed');
+  // Staff content: moderators cannot act on an Admin's post; an Admin cannot act on another Admin's.
+  const adminPost = await postAs({ userToken: staff.admin.userToken }, 'Admin announcement draft');
+  assert.equal((await api('POST', '/api/admin/moderation/actions', { ...as('moderator'), body: { targetType: 'post', targetId: adminPost, action: 'remove', reason: 'try' } })).body.code, 'RANK');
+  const superRemove = await api('POST', '/api/admin/moderation/actions', { ...as('super_admin'), body: { targetType: 'post', targetId: adminPost, action: 'remove', reason: 'Super admin can' } });
+  assert.equal(superRemove.status, 200);
+});
+
+t7('moderation: history by author, newest first, paginated', async () => {
+  const h = await api('GET', `/api/admin/moderation/actions?owner=${mod7.author.id}&limit=2`, as('moderator'));
+  assert.equal(h.status, 200);
+  assert.equal(h.body.items.length, 2);
+  assert.ok(h.body.nextCursor);
+  const all = [];
+  let cur = null;
+  do {
+    const p = await api('GET', `/api/admin/moderation/actions?owner=${mod7.author.id}&limit=2${cur ? '&before=' + encodeURIComponent(cur) : ''}`, as('moderator'));
+    all.push(...p.body.items);
+    cur = p.body.nextCursor;
+  } while (cur);
+  const [n] = await sql(`SELECT COUNT(*)::int n FROM moderation_actions WHERE target_owner_id = $1`, [mod7.author.id]);
+  assert.equal(all.length, n.n);
+  assert.ok(all.some(a => a.action === 'remove_post' && a.restored === true));
+});
+
+test('before migrate-v9: reporting and moderation say they are not available yet', { skip: V9 && 'only runs without migrate-v9' }, async () => {
+  const p = await makePlayer('prev9');
+  const post = await postAs(p, 'hello before v9');
+  const q = await makePlayer('prev9b');
+  const r = await report(q, { targetType: 'post', targetId: post, reason: 'spam' });
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, 'MODERATION_MIGRATION_PENDING');
+  const mine = await api('GET', '/api/me/reports', { token: q.userToken });
+  assert.deepEqual([mine.status, mine.body.available], [200, false]);
+  staff.moderator.adminToken = (await adminLogin(staff.moderator)).body.token;
+  const queue = await api('GET', '/api/admin/moderation/queue', as('moderator'));
+  assert.equal(queue.body.code, 'MODERATION_MIGRATION_PENDING');
+  assert.equal((await api('GET', '/api/feed?limit=5')).status, 200, 'feed unaffected');
+});
