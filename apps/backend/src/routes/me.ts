@@ -39,6 +39,9 @@ export function registerMeRoutes(
       }
       const { rows } = await pool.query(
         `SELECT id, distance_meters, activity_type, created_at, route_points,
+                -- Optional v8 columns: NULL / [] before migrate-v8-gameplay.sql is applied.
+                to_jsonb(runs) ->> 'verification_status' AS verification_status,
+                COALESCE(to_jsonb(runs) -> 'flags', '[]'::jsonb) AS flags,
                 to_char(created_at AT TIME ZONE 'UTC', ${CURSOR_SQL}) AS cursor_at
            FROM runs WHERE ${where}
           ORDER BY created_at DESC, id DESC
@@ -49,6 +52,8 @@ export function registerMeRoutes(
         items: rows.slice(0, limit).map((r) => ({
           ...runSummaryRow(r),
           route_points: Array.isArray(r.route_points) ? r.route_points : [],
+          verification_status: r.verification_status ?? null,
+          flags: Array.isArray(r.flags) ? r.flags : [],
         })),
         nextCursor: nextCursor(rows, limit),
       });

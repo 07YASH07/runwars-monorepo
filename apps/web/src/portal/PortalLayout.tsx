@@ -8,6 +8,7 @@ const TABS = [
   { to: '/app', label: 'Dashboard', end: true },
   { to: '/app/activities', label: 'Activities' },
   { to: '/app/zones', label: 'Zones' },
+  { to: '/app/battles', label: 'Battles' },
   { to: '/app/feed', label: 'Feed' },
   { to: '/app/friends', label: 'Friends' },
   { to: '/app/settings', label: 'Settings' },

@@ -438,3 +438,40 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Phase 6: activity review, zones, battles */
+.zone-map {
+  height: 460px;
+  border-radius: var(--sc-radius-md);
+  overflow: hidden;
+  border: 1px solid var(--sc-border);
+}
+
+.zone-pair {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.zone-fig {
+  margin: 0;
+}
+
+.outline {
+  background: var(--sc-bg-surface);
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius-sm);
+  display: block;
+}
+
+.outline--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.panel-links {
+  display: flex;
+  gap: 16px;
+  margin: -6px 0 14px;
+}

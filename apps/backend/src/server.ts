@@ -29,6 +29,11 @@ import { createAdminGuard, writeAudit } from './admin/adminAuth';
 import { registerAdminRoutes } from './admin/adminRoutes';
 import { registerAnalyticsRoutes } from './admin/analyticsRoutes';
 import { outranks } from './admin/permissions';
+import { createGameplaySchema } from './gameplay/schema';
+import { createGameplayRecords, type ZoneSnapshot } from './gameplay/records';
+import { verifyRoute, boundsOf, type VerificationResult } from './gameplay/verification';
+import { registerGameplayAdminRoutes } from './admin/gameplayRoutes';
+import { registerBattleRoutes } from './routes/battles';
 import {
   LivePlayerState,
   Territory,
@@ -114,6 +119,11 @@ const pool = new Pool({
   idleTimeoutMillis: 30000,
   max: 10,
 });
+
+// Phase 6: activity verification, zone history and battles (migrate-v8-gameplay.sql).
+// Works before the migration too: nothing extra is stored until the tables exist.
+const gameplaySchema = createGameplaySchema(pool);
+const gameplayRecords = createGameplayRecords(pool, gameplaySchema);
 
 // Live, continuously-updated DB state (not a one-shot flag).
 let isDbConnected = false;
@@ -238,8 +248,9 @@ function isPointInPolygon(point: { latitude: number; longitude: number }, polygo
 
 // Get total distance run by a player from DB or local store
 async function getPlayerTotalDistance(userId: string): Promise<number> {
-  const localDist = localStore.getUserStats(userId).total_distance;
-  if (localDist > 0) return localDist;
+  // The database is authoritative. The local store only holds runs recorded since
+  // this process started (it is ephemeral on Render), so it is a fallback for when
+  // the database is unreachable and must never override the real lifetime total.
   if (isDbConnected) {
     try {
       const res = await pool.query(
@@ -247,9 +258,11 @@ async function getPlayerTotalDistance(userId: string): Promise<number> {
         [userId]
       );
       return res.rows[0]?.total ?? 0;
-    } catch { return 0; }
+    } catch (err: any) {
+      console.warn('[Battle] distance lookup failed, using local store:', err.message);
+    }
   }
-  return 0;
+  return localStore.getUserStats(userId).total_distance;
 }
 
 // Delete territory from DB
@@ -346,7 +359,7 @@ function calculateDistance(points: any[]): number {
   return totalMeters;
 }
 
-async function saveRun(userId: string, routePoints: any[], distanceMeters: number, activityType?: string) {
+async function saveRun(userId: string, routePoints: any[], distanceMeters: number, activityType?: string, verification?: VerificationResult) {
   localStore.addRun({
     user_id: userId,
     route_points: routePoints,
@@ -356,6 +369,22 @@ async function saveRun(userId: string, routePoints: any[], distanceMeters: numbe
   });
   if (isDbConnected) {
     try {
+      if (verification && (await gameplaySchema.isReady())) {
+        try {
+          const result = await pool.query(
+            `INSERT INTO runs (user_id, route_points, distance_meters, activity_type,
+                               verification_status, flags, duration_s, avg_speed_kmh, max_speed_kmh)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+            [userId, JSON.stringify(routePoints), distanceMeters, activityType || 'run',
+             verification.status, JSON.stringify(verification.flags), verification.durationS,
+             verification.avgSpeedKmh, verification.maxSpeedKmh]
+          );
+          return result.rows[0]?.id;
+        } catch (err: any) {
+          if (err?.code !== '42703') throw err;
+          gameplaySchema.markMissing(); // columns gone: fall through to the original insert
+        }
+      }
       const result = await pool.query(
         `INSERT INTO runs (user_id, route_points, distance_meters, activity_type)
          VALUES ($1, $2, $3, $4) RETURNING id`,
@@ -369,8 +398,31 @@ async function saveRun(userId: string, routePoints: any[], distanceMeters: numbe
   return Date.now();
 }
 
-async function saveTerritory(territory: Territory) {
+async function saveTerritory(territory: Territory, runId?: number | null) {
   try {
+    if (await gameplaySchema.isReady()) {
+      const b = boundsOf(territory.polygonCoordinates);
+      try {
+        await pool.query(
+          `INSERT INTO territories (id, owner_id, polygon_coordinates, area_square_meters, color, run_session_id, claimed_at,
+                                    avg_speed_kmh, activity_type, run_id, min_lat, max_lat, min_lng, max_lng)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+           ON CONFLICT (id) DO UPDATE SET
+             polygon_coordinates = EXCLUDED.polygon_coordinates,
+             area_square_meters = EXCLUDED.area_square_meters,
+             avg_speed_kmh = EXCLUDED.avg_speed_kmh,
+             activity_type = EXCLUDED.activity_type`,
+          [territory.id, territory.userId, JSON.stringify(territory.polygonCoordinates), territory.areaSquareMeters,
+           territory.color, territory.runSessionId, territory.claimedAt, territory.avgSpeedKmh || 0,
+           territory.activityType || 'run', runId ?? null, b.minLat, b.maxLat, b.minLng, b.maxLng]
+        );
+        console.log(`[DB] Territory ${territory.id} saved successfully.`);
+        return;
+      } catch (err: any) {
+        if (err?.code !== '42703') throw err;
+        gameplaySchema.markMissing();
+      }
+    }
     await pool.query(
       `INSERT INTO territories (id, owner_id, polygon_coordinates, area_square_meters, color, run_session_id, claimed_at, avg_speed_kmh, activity_type)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -477,10 +529,12 @@ async function recordRun(payload: RunStopPayload): Promise<any> {
   payload.routePoints = sanitizeRoute(payload.routePoints) as any;
   payload.distanceMeters = calculateDistance(payload.routePoints);
   payload.activityType = (ALLOWED_ACTIVITIES.has(String(payload.activityType)) ? payload.activityType : 'run') as any;
-  console.log(`[Runs] Run recorded for user: ${payload.userId}, Distance: ${payload.distanceMeters.toFixed(0)}m`);
+  const verification = verifyRoute(payload.routePoints as any, String(payload.activityType));
+  (payload as any).verification = verification;
+  console.log(`[Runs] Run recorded for user: ${payload.userId}, Distance: ${payload.distanceMeters.toFixed(0)}m, verification: ${verification.status}`);
 
   // Persist run to DB and track the promise to avoid race conditions
-  const promise = saveRun(payload.userId, payload.routePoints || [], payload.distanceMeters, payload.activityType);
+  const promise = saveRun(payload.userId, payload.routePoints || [], payload.distanceMeters, payload.activityType, verification);
   ongoingDbWrites.set(payload.userId, promise);
   let runId = null;
   try {
@@ -522,7 +576,7 @@ async function recordRun(payload: RunStopPayload): Promise<any> {
   return runId;
 }
 
-async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): Promise<'claimed' | 'rejected' | 'lost'> {
+async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, runId: number | null = null): Promise<'claimed' | 'rejected' | 'lost'> {
   payload.polygonCoordinates = sanitizeRoute(payload.polygonCoordinates);
   if (payload.polygonCoordinates.length < 3) {
     reply('claim:rejected', { reason: 'Not enough GPS points to form a territory.' });
@@ -603,6 +657,17 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): 
     activityType
   };
 
+  const snapshot = (t: Territory, run: number | null = null): ZoneSnapshot => ({
+    id: t.id,
+    ownerId: t.userId,
+    polygon: t.polygonCoordinates,
+    areaSquareMeters: t.areaSquareMeters,
+    color: t.color,
+    activityType: t.activityType || 'run',
+    claimedAt: t.claimedAt,
+    runId: run,
+  });
+
   // ⚔️ Territory Battle Engine — check for overlaps with other players' territories
   const newBBox = getBBox(newTerritory.polygonCoordinates);
   const attackerDistance = await getPlayerTotalDistance(payload.userId);
@@ -624,6 +689,15 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): 
 
     console.log(`[Battle] ⚔️ Conflict! Attacker ${payload.userId} (${attackerDistance}m) vs Defender ${existing.userId} (${defenderDistance}m) → Winner: ${winner}`);
 
+    // Keep the battle and the inputs that decided it (for history and disputes).
+    const battleId = await gameplayRecords.battle({
+      attacker: snapshot(newTerritory, runId),
+      defender: snapshot(existing),
+      attackerValue: attackerDistance,
+      defenderValue: defenderDistance,
+      attackerWins,
+    });
+
     if (attackerWins) {
       // Delete loser's territory
       await deleteTerritory(existing.id);
@@ -632,6 +706,7 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): 
 
     // Broadcast conflict result to all clients
     const conflictPayload = {
+      battleId,
       winnerId: winner,
       loserId: loser,
       stolenTerritoryId,
@@ -671,7 +746,15 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): 
   }
 
   // Save to DB
-  await saveTerritory(newTerritory);
+  await saveTerritory(newTerritory, runId);
+  await gameplayRecords.capture({
+    territoryId: newTerritory.id,
+    event: 'claimed',
+    ownerId: newTerritory.userId,
+    runId,
+    area: newTerritory.areaSquareMeters,
+    activityType: newTerritory.activityType || 'run',
+  });
 
   // Auto-create a feed post for this claim
   try {
@@ -913,6 +996,20 @@ registerAdminRoutes(app, {
 
 // Admin analytics (Phase 5): date-ranged aggregates, no coordinates.
 registerAnalyticsRoutes(app, { pool, guard: adminGuard });
+
+// Activity review, zone management and battles (Phase 6).
+registerGameplayAdminRoutes(app, {
+  pool,
+  guard: adminGuard,
+  schema: gameplaySchema,
+  records: gameplayRecords,
+  zonesChanged: (removedIds, restored) => {
+    for (const id of removedIds) territoriesCache.delete(id);
+    for (const t of restored) territoriesCache.set(t.id, t);
+    io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
+  },
+});
+registerBattleRoutes(app, { pool, requireAuth, schema: gameplaySchema });
 
 // --- Phase 2: Social REST Routes ---
 
@@ -1886,7 +1983,9 @@ app.post('/api/runs', requireAuth, async (req, res) => {
       }
     }
 
-    const runId = await recordRun({ userId, routePoints: route as any, distanceMeters: 0, activityType });
+    const runPayload: any = { userId, routePoints: route as any, distanceMeters: 0, activityType };
+    const runId = await recordRun(runPayload);
+    const verification: VerificationResult | undefined = runPayload.verification;
     let claim: string | null = null;
     let claimReason: string | null = null;
     let claimArea = 0;
@@ -1905,7 +2004,8 @@ app.post('/api/runs', requireAuth, async (req, res) => {
           if (event === 'claim:rejected' || event === 'claim:lost') claimReason = data?.reason || null;
           const sid = userToSocket.get(userId);
           if (sid) io.to(sid).emit(event, data);
-        }
+        },
+        typeof runId === 'number' ? runId : Number(runId) || null
       );
       if (claim === 'claimed') claimArea = Math.round(claimPayload.areaSquareMeters || 0);
     }
@@ -1914,7 +2014,10 @@ app.post('/api/runs', requireAuth, async (req, res) => {
       for (const [k, v] of recentRunKeys) if (Date.now() - v.at > 24 * 3600 * 1000) recentRunKeys.delete(k);
     }
     const distanceMeters = calculateDistance(route);
-    res.status(201).json({ runId, claim, claimReason, claimArea, distanceMeters, ...summarizeRoute(route) });
+    res.status(201).json({
+      runId, claim, claimReason, claimArea, distanceMeters, ...summarizeRoute(route),
+      verification: verification ? { status: verification.status, flags: verification.flags } : null,
+    });
   } catch (err: any) {
     console.error('[Runs] submit error:', err.message);
     res.status(500).json({ error: 'Could not save the run. It will be retried.' });
@@ -2046,6 +2149,7 @@ app.delete('/api/admin/territory/:id', can('territories.manage'), async (req, re
         return res.status(404).json({ error: 'Zone not found.' });
       }
       await writeAudit(client, req, { action: 'territory.delete', targetType: 'territory', targetId: id, reason, details: del.rows[0] });
+      await gameplayRecords.capture({ territoryId: id, event: 'removed_by_admin', ownerId: del.rows[0].owner_id, actorId: req.admin!.id, area: del.rows[0].area_square_meters }, client);
       await client.query('COMMIT');
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
@@ -2070,6 +2174,13 @@ app.post('/api/admin/reset-grid', can('territories.reset'), async (req, res) => 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      if (await gameplaySchema.isReady()) {
+        await client.query(
+          `INSERT INTO territory_captures (territory_id, event, owner_id, actor_id, area_square_meters, activity_type)
+           SELECT id, 'removed_by_admin', owner_id, $1, area_square_meters, activity_type FROM territories`,
+          [req.admin!.id]
+        );
+      }
       const del = await client.query('DELETE FROM territories');
       await writeAudit(client, req, { action: 'territory.reset_all', targetType: 'territory', targetId: '*', reason, details: { deleted: del.rowCount } });
       await client.query('COMMIT');

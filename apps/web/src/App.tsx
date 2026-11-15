@@ -19,6 +19,7 @@ import Zones from './portal/Zones';
 import Feed from './portal/Feed';
 import Friends from './portal/Friends';
 import Settings from './portal/Settings';
+import Battles from './portal/Battles';
 
 /** Public website routes plus the signed-in player portal under /app. */
 export function AppRoutes() {
@@ -44,6 +45,7 @@ export function AppRoutes() {
           <Route index element={<Dashboard />} />
           <Route path="activities" element={<Activities />} />
           <Route path="zones" element={<Zones />} />
+          <Route path="battles" element={<Battles />} />
           <Route path="feed" element={<Feed />} />
           <Route path="friends" element={<Friends />} />
           <Route path="settings" element={<Settings />} />

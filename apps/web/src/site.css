@@ -828,3 +828,21 @@ main:focus {
 .player__head .player__badges {
   justify-content: flex-start;
 }
+
+/* Battles */
+.battle__line {
+  margin: 0 0 4px;
+}
+
+.dispute-form {
+  margin-top: 12px;
+}
+
+.dispute-form .sc-label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.verification {
+  display: inline-flex;
+}

@@ -971,3 +971,248 @@ test('analytics: identical requests are served from the 60 s cache', async () =>
   assert.equal(b.body.generatedAt, a.body.generatedAt);
   assert.equal(b.body.inRange.new_players, a.body.inRange.new_players, 'cached snapshot');
 });
+
+// ─── Phase 6: activity verification, battles, disputes, zone management ───────
+
+const V8 = !process.env.SKIP_V8; // the suite also runs against a database without migrate-v8
+const t6 = (name, fn) => test(name, { skip: !V8 && 'migrate-v8 not applied in this run' }, fn);
+
+// A separate arena so these zones never collide with earlier tests.
+const ARENA6 = { lat: BASE_LAT + (BASE_LAT > 0 ? -0.4 : 0.4), lng: BASE_LNG };
+let arenaShift = 0;
+/** A plausible loop: n points, stepSec apart, radius r degrees, at (lat, lng). */
+function loop({ lat = ARENA6.lat, lng = ARENA6.lng, n = 16, stepSec = 15, r = 0.0006, start = Date.now() - 3600000 } = {}) {
+  return Array.from({ length: n }, (_, i) => ({
+    latitude: lat + Math.sin((i / n) * 2 * Math.PI) * r,
+    longitude: lng + Math.cos((i / n) * 2 * Math.PI) * r,
+    timestamp: start + i * stepSec * 1000,
+  }));
+}
+/** A long, plausible straight run somewhere else (adds lifetime distance without claiming). */
+async function addDistance(acct, km) {
+  arenaShift += 0.05;
+  const steps = Math.ceil(km * 10); // 100 m per 30 s = 12 km/h
+  const start = Date.now() - 7200000 - Math.floor(Math.random() * 1e6);
+  const pts = Array.from({ length: steps + 1 }, (_, i) => ({
+    latitude: ARENA6.lat + 0.2 + arenaShift + i * 0.0009,
+    longitude: ARENA6.lng + 0.2,
+    timestamp: start + i * 30000,
+  }));
+  const r = await api('POST', '/api/runs', { token: acct.userToken, body: { routePoints: pts, activityType: 'run' } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return r.body;
+}
+/** Player fixture created directly in the throwaway database (keeps the sign-up rate limit out of the way). */
+async function makePlayer(label) {
+  const id = 'usr_t6_' + uniq() + uniq();
+  await sql(`INSERT INTO users (id, email, display_name, character_type, color) VALUES ($1, $2, $3, 'scout', '#00BFFF')`, [id, id + '@test.local', label + ' ' + uniq()]);
+  return { id, userToken: jwt.sign({ sub: id }, JWT_SECRET, { algorithm: 'HS256', expiresIn: '1h' }) };
+}
+const dbDistance = async (id) => (await sql('SELECT COALESCE(SUM(distance_meters),0)::float d FROM runs WHERE user_id = $1', [id]))[0].d;
+
+t6('verification: plausible activities are verified and stored with timing and speeds', async () => {
+  const p = await makePlayer('verifier');
+  const r = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: loop({ lat: ARENA6.lat - 0.1 }), activityType: 'run' } });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.verification.status, 'verified', JSON.stringify(r.body.verification));
+  const [row] = await sql('SELECT verification_status, flags, duration_s, avg_speed_kmh, max_speed_kmh FROM runs WHERE id = $1', [r.body.runId]);
+  assert.equal(row.verification_status, 'verified');
+  assert.deepEqual(row.flags, []);
+  assert.equal(row.duration_s, 225);
+  assert.ok(row.avg_speed_kmh > 3 && row.avg_speed_kmh < 15, 'avg ' + row.avg_speed_kmh);
+  const mine = await api('GET', '/api/me/runs', { token: p.userToken });
+  assert.equal(mine.body.items[0].verification_status, 'verified');
+});
+
+t6('verification: speed cheats and GPS jumps are flagged, gaps leave it unverified', async () => {
+  const p = await makePlayer('cheater');
+  const fastWalk = loop({ lat: ARENA6.lat - 0.12, stepSec: 2 }); // ~40 km/h "walk"
+  const w = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: fastWalk, activityType: 'walk' } });
+  assert.equal(w.body.verification.status, 'flagged');
+  assert.ok(w.body.verification.flags.some(f => f.code === 'avg_speed_exceeded'));
+  const jumpy = loop({ lat: ARENA6.lat - 0.14 });
+  jumpy[8] = { ...jumpy[8], latitude: jumpy[8].latitude + 0.02 }; // 2 km teleport and back in 15 s
+  const j = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: jumpy, activityType: 'run' } });
+  assert.equal(j.body.verification.status, 'flagged');
+  assert.ok(j.body.verification.flags.some(f => f.code === 'gps_jump'), JSON.stringify(j.body.verification));
+  const gappy = loop({ lat: ARENA6.lat - 0.16 }).map((pt, i) => ({ ...pt, timestamp: pt.timestamp + (i >= 8 ? 600000 : 0) }));
+  const g = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: gappy, activityType: 'run' } });
+  assert.equal(g.body.verification.status, 'unverified');
+  assert.ok(g.body.verification.flags.some(f => f.code === 'gps_gap'));
+  const stored = await sql('SELECT verification_status FROM runs WHERE user_id = $1 ORDER BY id', [p.id]);
+  assert.deepEqual(stored.map(s => s.verification_status), ['flagged', 'flagged', 'unverified']);
+});
+
+const duel = {}; // X (defender), Y (attacker)
+
+t6('battles: a failed attack is recorded with the real database distances', async () => {
+  duel.X = await makePlayer('defenderx');
+  duel.Y = await makePlayer('attackery');
+  await addDistance(duel.X, 3);
+  const claimX = await api('POST', '/api/runs', { token: duel.X.userToken, body: { routePoints: loop(), activityType: 'run', claim: { color: '#22C55E' } } });
+  assert.equal(claimX.body.claim, 'claimed', JSON.stringify(claimX.body));
+  duel.xZone = (await sql('SELECT id, run_id FROM territories WHERE owner_id = $1', [duel.X.id]))[0];
+  assert.equal(duel.xZone.run_id, claimX.body.runId, 'zone linked to the claiming activity');
+  const xCaptures = await sql(`SELECT event, run_id FROM territory_captures WHERE territory_id = $1`, [duel.xZone.id]);
+  assert.deepEqual(xCaptures.map(c => c.event), ['claimed']);
+
+  const attack = await api('POST', '/api/runs', { token: duel.Y.userToken, body: { routePoints: loop({ start: Date.now() - 1800000 }), activityType: 'run', claim: { color: '#EF4444' } } });
+  assert.equal(attack.body.claim, 'lost');
+  const [b] = await sql('SELECT * FROM battles WHERE attacker_id = $1', [duel.Y.id]);
+  assert.equal(b.outcome, 'defender_held');
+  assert.equal(b.winner_id, duel.X.id);
+  assert.equal(b.loser_id, duel.Y.id);
+  assert.equal(b.rule, 'lifetime_distance_v1');
+  assert.equal(b.attacker_run_id, attack.body.runId);
+  assert.ok(Math.abs(b.attacker_value - (await dbDistance(duel.Y.id))) < 1e-6, 'attacker input = DB lifetime distance');
+  assert.ok(Math.abs(b.defender_value - (await dbDistance(duel.X.id))) < 1e-6, 'defender input = DB lifetime distance');
+  assert.ok(b.attacker_zone.polygon.length >= 3 && b.defender_zone.id === duel.xZone.id, 'both zones snapshotted');
+  duel.heldBattle = b.id;
+});
+
+t6('battles: a successful attack removes the defender zone and records history', async () => {
+  await addDistance(duel.Y, 8);
+  const attack = await api('POST', '/api/runs', { token: duel.Y.userToken, body: { routePoints: loop({ start: Date.now() - 900000 }), activityType: 'run', claim: { color: '#EF4444' } } });
+  assert.equal(attack.body.claim, 'claimed');
+  const [b] = await sql(`SELECT * FROM battles WHERE attacker_id = $1 AND outcome = 'attacker_won'`, [duel.Y.id]);
+  assert.ok(b, 'battle recorded');
+  assert.equal(b.winner_id, duel.Y.id);
+  assert.equal(b.defender_territory_id, duel.xZone.id);
+  duel.wonBattle = b.id;
+  duel.yZone = b.attacker_territory_id;
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM territories WHERE id = $1', [duel.xZone.id]))[0].n, 0, "X's zone is gone");
+  const lost = await sql(`SELECT event, battle_id FROM territory_captures WHERE territory_id = $1 ORDER BY id`, [duel.xZone.id]);
+  assert.deepEqual(lost.map(c => c.event), ['claimed', 'lost_in_battle']);
+  assert.equal(Number(lost[1].battle_id), Number(b.id));
+});
+
+t6('battles: players see their own battles; only the loser can dispute, once, with a reason', async () => {
+  const xs = await api('GET', '/api/me/battles', { token: duel.X.userToken });
+  assert.equal(xs.status, 200);
+  assert.equal(xs.body.available, true);
+  const won = xs.body.items.find(i => Number(i.id) === Number(duel.heldBattle));
+  const lostOne = xs.body.items.find(i => Number(i.id) === Number(duel.wonBattle));
+  assert.equal(won.i_won, true);
+  assert.equal(won.can_dispute, false, 'winners cannot dispute');
+  assert.equal(lostOne.i_won, false);
+  assert.equal(lostOne.can_dispute, true);
+  assert.equal(lostOne.opponent_id, duel.Y.id);
+  assert.ok(!JSON.stringify(xs.body).includes('latitude'), 'no outlines in the player list');
+  const outsider = await makePlayer('outsider');
+  assert.equal((await api('POST', `/api/battles/${duel.wonBattle}/dispute`, { token: outsider.userToken, body: { reason: 'I was not even there!!' } })).status, 404);
+  assert.equal((await api('POST', `/api/battles/${duel.wonBattle}/dispute`, { token: duel.Y.userToken, body: { reason: 'Winner trying to dispute' } })).body.code, 'NOT_LOSER');
+  assert.equal((await api('POST', `/api/battles/${duel.wonBattle}/dispute`, { token: duel.X.userToken, body: { reason: 'short' } })).status, 400);
+  const ok = await api('POST', `/api/battles/${duel.wonBattle}/dispute`, { token: duel.X.userToken, body: { reason: 'The attacker drove a car through my zone.' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.dispute_status, 'open');
+  assert.equal((await api('POST', `/api/battles/${duel.wonBattle}/dispute`, { token: duel.X.userToken, body: { reason: 'Disputing it a second time.' } })).body.code, 'ALREADY_DISPUTED');
+  // Outside the 7-day window.
+  await sql(`UPDATE battles SET created_at = NOW() - interval '8 days' WHERE id = $1`, [duel.heldBattle]);
+  assert.equal((await api('POST', `/api/battles/${duel.heldBattle}/dispute`, { token: duel.Y.userToken, body: { reason: 'Too late to complain now.' } })).body.code, 'DISPUTE_WINDOW_CLOSED');
+});
+
+t6('admin battles: permissions, outlines only for zone managers, and dispute queue', async () => {
+  for (const role of ['moderator', 'support']) staff[role].adminToken = (await adminLogin(staff[role])).body.token;
+  assert.equal((await api('GET', '/api/admin/battles', as('analyst'))).status, 403);
+  const queue = await api('GET', '/api/admin/battles?dispute=open', as('support'));
+  assert.equal(queue.status, 200);
+  assert.ok(queue.body.items.some(b => Number(b.id) === Number(duel.wonBattle)));
+  assert.ok(queue.body.counts.open >= 1);
+  const supportView = await api('GET', `/api/admin/battles/${duel.wonBattle}`, as('support'));
+  assert.equal(supportView.body.battle.defender_zone.outline, undefined, 'support has no territories.manage');
+  assert.equal(supportView.body.canResolve, false);
+  assert.equal((await api('POST', `/api/admin/battles/${duel.wonBattle}/resolve`, { ...as('support'), body: { decision: 'uphold', reason: 'looks fine' } })).status, 403);
+  const modView = await api('GET', `/api/admin/battles/${duel.wonBattle}`, as('moderator'));
+  assert.ok(modView.body.battle.defender_zone.outline.length >= 3);
+  assert.ok(modView.body.battle.defender_zone.outline.every(p => p.timestamp === undefined), 'outline has no timestamps');
+  assert.equal(modView.body.canResolve, true);
+  assert.equal(modView.body.battle.dispute_reason, 'The attacker drove a car through my zone.');
+});
+
+t6('admin battles: overturning restores the loser zone, removes the winner zone, and is audited', async () => {
+  assert.equal((await api('POST', `/api/admin/battles/${duel.wonBattle}/resolve`, { ...as('moderator'), body: { decision: 'overturn' } })).status, 400, 'reason required');
+  const r = await api('POST', `/api/admin/battles/${duel.wonBattle}/resolve`, { ...as('moderator'), body: { decision: 'overturn', reason: 'GPS shows a vehicle' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.zonesRestored, [duel.xZone.id]);
+  assert.deepEqual(r.body.zonesRemoved, [duel.yZone]);
+  const zones = await sql('SELECT id, owner_id FROM territories WHERE id = ANY($1)', [[duel.xZone.id, duel.yZone]]);
+  assert.deepEqual(zones.map(z => [z.id, z.owner_id]), [[duel.xZone.id, duel.X.id]]);
+  const map = await api('GET', '/territories');
+  assert.ok(map.body.some(t => t.id === duel.xZone.id) && !map.body.some(t => t.id === duel.yZone), 'live map updated');
+  const hist = await sql(`SELECT territory_id, event, actor_id FROM territory_captures WHERE battle_id = $1 ORDER BY id`, [duel.wonBattle]);
+  assert.deepEqual(hist.map(h => [h.territory_id, h.event]), [[duel.xZone.id, 'lost_in_battle'], [duel.yZone, 'removed_by_admin'], [duel.xZone.id, 'restored_by_admin']]);
+  assert.equal(hist[2].actor_id, staff.moderator.id);
+  const [audit] = await sql(`SELECT actor_id, reason, details FROM admin_audit_log WHERE action = 'battle.overturn' AND target_id = $1`, [String(duel.wonBattle)]);
+  assert.equal(audit.actor_id, staff.moderator.id);
+  assert.equal(audit.reason, 'GPS shows a vehicle');
+  assert.equal((await api('POST', `/api/admin/battles/${duel.wonBattle}/resolve`, { ...as('moderator'), body: { decision: 'uphold', reason: 'again' } })).body.code, 'NOT_DISPUTED');
+  const mine = await api('GET', '/api/me/battles', { token: duel.X.userToken });
+  assert.equal(mine.body.items.find(i => Number(i.id) === Number(duel.wonBattle)).dispute_status, 'overturned');
+});
+
+t6('admin activity review: queue, private routes only with location.read, reject removes zones', async () => {
+  assert.equal((await api('GET', '/api/admin/runs', as('analyst'))).status, 403);
+  assert.equal((await api('GET', '/api/admin/runs', as('support'))).status, 403);
+  const q = await api('GET', '/api/admin/runs?status=flagged', as('moderator'));
+  assert.equal(q.status, 200);
+  assert.ok(q.body.items.length >= 2 && q.body.items.every(r => r.verification_status === 'flagged'));
+  assert.ok(q.body.counts.flagged >= 2 && q.body.counts.verified >= 1);
+  // A claiming activity by a player, flagged for a GPS jump.
+  const p = await makePlayer('flaggedclaimer');
+  const pts = loop({ lat: ARENA6.lat - 0.2, r: 0.0008 });
+  pts[5] = { ...pts[5], latitude: pts[5].latitude + 0.003 }; // ~330 m jump: flagged, but the average stays under the claim limit
+  const sub = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: pts, activityType: 'run', claim: { color: '#22C55E' } } });
+  assert.equal(sub.body.verification.status, 'flagged');
+  assert.equal(sub.body.claim, 'claimed');
+  const zoneId = (await sql('SELECT id FROM territories WHERE run_id = $1', [sub.body.runId]))[0].id;
+
+  const modDetail = await api('GET', `/api/admin/runs/${sub.body.runId}`, as('moderator'));
+  assert.equal(modDetail.body.routeHidden, true);
+  assert.equal(modDetail.body.route, undefined, 'moderators never receive raw GPS');
+  assert.deepEqual(modDetail.body.zones.map(z => z.id), [zoneId]);
+  const adminDetail = await api('GET', `/api/admin/runs/${sub.body.runId}`, as('admin'));
+  assert.equal(adminDetail.body.route.length, pts.length, 'admins with location.read see the route');
+  assert.equal((await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action = 'location.run_view' AND target_id = $1`, [String(sub.body.runId)]))[0].n, 1, 'route view audited');
+
+  assert.equal((await api('POST', `/api/admin/runs/${sub.body.runId}/review`, { ...as('moderator'), body: { decision: 'verify', reason: 'ok', removeZones: true } })).status, 400);
+  const rej = await api('POST', `/api/admin/runs/${sub.body.runId}/review`, { ...as('moderator'), body: { decision: 'reject', reason: 'Teleport in GPS', removeZones: true } });
+  assert.equal(rej.status, 200, JSON.stringify(rej.body));
+  assert.deepEqual(rej.body.zonesRemoved, [zoneId]);
+  const [run] = await sql('SELECT verification_status, reviewed_by, review_note FROM runs WHERE id = $1', [sub.body.runId]);
+  assert.deepEqual([run.verification_status, run.reviewed_by, run.review_note], ['rejected', staff.moderator.id, 'Teleport in GPS']);
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM territories WHERE id = $1', [zoneId]))[0].n, 0);
+  assert.deepEqual((await sql(`SELECT event FROM territory_captures WHERE territory_id = $1 ORDER BY id`, [zoneId])).map(c => c.event), ['claimed', 'removed_by_admin']);
+  assert.ok(!(await api('GET', '/territories')).body.some(t => t.id === zoneId), 'removed from the live map');
+  // Rank: a moderator cannot review an Admin's activity.
+  const adminRun = await api('POST', '/api/runs', { token: staff.admin.userToken, body: { routePoints: loop({ lat: ARENA6.lat - 0.22 }), activityType: 'run' } });
+  const rank = await api('POST', `/api/admin/runs/${adminRun.body.runId}/review`, { ...as('moderator'), body: { decision: 'reject', reason: 'nope' } });
+  assert.equal(rank.body.code, 'RANK');
+});
+
+t6('admin zones: viewport loading is bounded, outlines are small, history is complete', async () => {
+  const d = 0.01;
+  const v = await api('GET', `/api/admin/territories?bbox=${ARENA6.lng - d},${ARENA6.lat - d},${ARENA6.lng + d},${ARENA6.lat + d}`, as('moderator'));
+  assert.equal(v.status, 200);
+  assert.equal(v.body.mode, 'viewport');
+  const z = v.body.items.find(i => i.id === duel.xZone.id);
+  assert.ok(z, 'restored zone is in the viewport');
+  assert.ok(z.outline.length <= 80 && z.outline.every(p => p.timestamp === undefined));
+  assert.equal(z.owner_name.startsWith('defenderx'), true);
+  assert.equal((await api('GET', `/api/admin/territories?bbox=-10,-10,10,10`, as('moderator'))).body.code, 'VIEWPORT_TOO_LARGE');
+  assert.equal((await api('GET', `/api/admin/territories?bbox=a,b,c,d`, as('moderator'))).status, 400);
+  assert.equal((await api('GET', `/api/admin/territories`, as('analyst'))).status, 403);
+  const list = await api('GET', `/api/admin/territories?limit=2`, as('moderator'));
+  assert.equal(list.body.mode, 'list');
+  assert.equal(list.body.items.length, 2);
+  assert.ok(list.body.nextCursor);
+  const h = await api('GET', `/api/admin/territories/${duel.xZone.id}/history`, as('moderator'));
+  assert.deepEqual(h.body.captures.map(c => c.event).reverse(), ['claimed', 'lost_in_battle', 'restored_by_admin']);
+  assert.ok(h.body.battles.some(b => Number(b.id) === Number(duel.wonBattle)));
+});
+
+t6('admin zones: deleting a zone writes history in the same transaction', async () => {
+  const r = await api('DELETE', `/api/admin/territory/${duel.xZone.id}`, { ...as('admin'), body: { reason: 'Test removal' } });
+  assert.equal(r.status, 200);
+  const last = (await sql(`SELECT event, actor_id FROM territory_captures WHERE territory_id = $1 ORDER BY id DESC LIMIT 1`, [duel.xZone.id]))[0];
+  assert.deepEqual([last.event, last.actor_id], ['removed_by_admin', staff.admin.id]);
+});

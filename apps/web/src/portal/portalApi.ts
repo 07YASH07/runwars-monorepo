@@ -35,6 +35,30 @@ export interface Activity {
   pace_seconds_per_km: number | null;
   avg_speed_kmh: number | null;
   route_points: RoutePoint[];
+  /** Server verification (null for activities recorded before verification existed). */
+  verification_status: 'verified' | 'unverified' | 'flagged' | 'rejected' | null;
+  flags: { code: string; severity: string; detail: string }[];
+}
+
+export interface Battle {
+  id: number;
+  created_at: string;
+  outcome: 'attacker_won' | 'defender_held';
+  rule: string;
+  dispute_status: 'none' | 'open' | 'upheld' | 'overturned';
+  resolution_note: string | null;
+  i_attacked: boolean;
+  i_won: boolean;
+  opponent_id: string;
+  opponent_name: string | null;
+  my_value: number;
+  their_value: number;
+  my_zone_area: number | null;
+  can_dispute: boolean;
+}
+
+export interface BattlePage extends Page<Battle> {
+  available: boolean;
 }
 
 export interface Zone {
@@ -142,6 +166,10 @@ export function portalApi(token: string) {
       request<unknown>('POST', '/api/followers/unfollow', { token, body: { followingId: userId } }),
     profile: (userId: string, signal?: AbortSignal) =>
       request<{ user: FullProfileUser }>('GET', `/api/profile/${encodeURIComponent(userId)}`, { token, signal }),
+    battles: (cursor: string | null, limit = 10, signal?: AbortSignal) =>
+      request<BattlePage>('GET', `/api/me/battles${q(cursor, limit)}`, { token, signal }),
+    dispute: (battleId: number, reason: string) =>
+      request<{ dispute_status: string }>('POST', `/api/battles/${battleId}/dispute`, { token, body: { reason } }),
     updateProfile: (body: { displayName?: string; bio?: string; characterType?: string; color?: string }) =>
       request<{ success: boolean }>('POST', '/api/profile/update', { token, body }),
   };

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Badge, Button, Card, Grid, Notice, Spinner, StatTile } from '@strideclash/ui';
+import { Link } from 'react-router-dom';
 import { ROLE_OPTIONS, roleLabel } from '../adminApi';
 import { useAdminAuth } from '../context/AdminAuthContext';
 
@@ -289,6 +290,12 @@ function UserPanel({
           </>
         )}
       </dl>
+      {(can('runs.review') || can('battles.read')) && (
+        <p className="small panel-links">
+          {can('runs.review') && <Link to={`/activities?status=all&user=${encodeURIComponent(u.id)}`}>Review activities</Link>}
+          {can('battles.read') && <Link to={`/battles?dispute=any&player=${encodeURIComponent(u.id)}`}>Battles</Link>}
+        </p>
+      )}
       <Grid min={120} className="panel-stats">
         <StatTile label="Activities" value={u.total_runs} />
         <StatTile label="Distance" value={km(u.total_distance)} />

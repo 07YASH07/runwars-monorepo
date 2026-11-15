@@ -22,6 +22,9 @@ export const PERMISSIONS = [
   'content.moderate', // remove posts and comments (Phase 7)
   'territories.manage', // remove a single zone
   'territories.reset', // wipe every zone
+  'runs.review', // review flagged activities, approve or reject them
+  'battles.read', // battle history and disputes
+  'battles.resolve', // uphold or overturn a disputed battle
   'announcements.manage',
   'push.send',
   'audit.read',
@@ -34,10 +37,13 @@ const ROLE_PERMISSIONS: Record<AdminRole, readonly Permission[]> = {
   admin: [
     'dashboard.read', 'analytics.read', 'location.read', 'users.read', 'users.read_private', 'users.edit',
     'users.status', 'content.moderate', 'territories.manage', 'announcements.manage', 'push.send', 'audit.read',
-    'system.health',
+    'system.health', 'runs.review', 'battles.read', 'battles.resolve',
   ],
-  moderator: ['dashboard.read', 'users.read', 'users.status', 'content.moderate', 'territories.manage'],
-  support: ['dashboard.read', 'users.read', 'users.read_private', 'users.edit'],
+  moderator: [
+    'dashboard.read', 'users.read', 'users.status', 'content.moderate', 'territories.manage',
+    'runs.review', 'battles.read', 'battles.resolve',
+  ],
+  support: ['dashboard.read', 'users.read', 'users.read_private', 'users.edit', 'battles.read'],
   analyst: ['dashboard.read', 'analytics.read'],
 };
 

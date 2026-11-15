@@ -42,6 +42,7 @@ export default function Activities() {
                 <div className="activity__body">
                   <div className="activity__head">
                     <Badge tone="info">{ACTIVITY_LABEL[a.activity_type] || a.activity_type}</Badge>
+                    <VerificationBadge status={a.verification_status} flags={a.flags} />
                     <time className="muted small" dateTime={a.created_at}>
                       {formatDateTime(a.created_at)}
                     </time>
@@ -89,5 +90,25 @@ export default function Activities() {
         </div>
       )}
     </>
+  );
+}
+
+const VERIFICATION: Record<string, { label: string; tone: 'success' | 'warning' | 'info' | 'neutral' }> = {
+  verified: { label: 'Verified', tone: 'success' },
+  unverified: { label: 'Unverified', tone: 'info' },
+  flagged: { label: 'Under review', tone: 'warning' },
+  rejected: { label: 'Rejected', tone: 'neutral' },
+};
+
+/** Server verification result; the reasons are shown as text, never colour alone. */
+function VerificationBadge({ status, flags }: { status: Activity['verification_status']; flags: Activity['flags'] }) {
+  if (!status) return null;
+  const v = VERIFICATION[status];
+  const why = (flags || []).map((f) => f.detail).join(' ');
+  return (
+    <span className="verification" title={why || undefined}>
+      <Badge tone={v.tone}>{v.label}</Badge>
+      {why && <span className="sc-visually-hidden"> {why}</span>}
+    </span>
   );
 }
