@@ -1,4 +1,5 @@
-import { NavLink, Outlet } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { Avatar, Container } from '@strideclash/ui';
 import { safeImageUrl } from '../api';
 import { safeColor } from '../format';
@@ -41,6 +42,7 @@ function PortalShell() {
               <div className="muted small">Player portal</div>
             </div>
           </div>
+          <NotificationBell />
           <nav className="portal__tabs" aria-label="Player portal">
             {TABS.map((t) => (
               <NavLink key={t.to} to={t.to} end={t.end} className="portal__tab">
@@ -54,5 +56,36 @@ function PortalShell() {
         <Outlet />
       </Container>
     </div>
+  );
+}
+
+/** Unread notification count; refreshed every minute and whenever the page changes. */
+function NotificationBell() {
+  const { api } = useAuth();
+  const { pathname } = useLocation();
+  const [state, setState] = useState<{ available: boolean; unread: number } | null>(null);
+
+  useEffect(() => {
+    if (!api) return;
+    let stop = false;
+    const load = () => api.unreadCount().then((r) => !stop && setState(r), () => {});
+    load();
+    const t = setInterval(load, 60_000);
+    const onRead = () => load();
+    window.addEventListener('notifications:changed', onRead);
+    return () => {
+      stop = true;
+      clearInterval(t);
+      window.removeEventListener('notifications:changed', onRead);
+    };
+  }, [api, pathname]);
+
+  if (!state?.available) return null;
+  const label = state.unread ? `Notifications, ${state.unread} unread` : 'Notifications';
+  return (
+    <Link to="/app/notifications" className="bell" aria-label={label} data-unread={state.unread}>
+      <span aria-hidden="true">🔔</span>
+      {state.unread > 0 && <span className="bell__count" aria-hidden="true">{state.unread > 99 ? '99+' : state.unread}</span>}
+    </Link>
   );
 }

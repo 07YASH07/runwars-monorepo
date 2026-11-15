@@ -25,6 +25,7 @@ export const PERMISSIONS = [
   'runs.review', // review flagged activities, approve or reject them
   'battles.read', // battle history and disputes
   'battles.resolve', // uphold or overturn a disputed battle
+  'seasons.manage', // create, edit and finalize seasons
   'announcements.manage',
   'push.send',
   'audit.read',
@@ -37,7 +38,7 @@ const ROLE_PERMISSIONS: Record<AdminRole, readonly Permission[]> = {
   admin: [
     'dashboard.read', 'analytics.read', 'location.read', 'users.read', 'users.read_private', 'users.edit',
     'users.status', 'content.moderate', 'territories.manage', 'announcements.manage', 'push.send', 'audit.read',
-    'system.health', 'runs.review', 'battles.read', 'battles.resolve',
+    'system.health', 'runs.review', 'battles.read', 'battles.resolve', 'seasons.manage',
   ],
   moderator: [
     'dashboard.read', 'users.read', 'users.status', 'content.moderate', 'territories.manage',

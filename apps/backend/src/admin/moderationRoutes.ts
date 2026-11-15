@@ -31,6 +31,7 @@ import {
 import type { ProfileAction, TargetType } from '../moderation/content';
 import type { ModerationSchema } from '../moderation/schema';
 import { MODERATION_PENDING } from '../moderation/schema';
+import type { Progression } from '../progression/engine';
 
 const ACTIONS_BY_TYPE: Record<TargetType, string[]> = {
   post: ['remove', 'dismiss'],
@@ -52,7 +53,7 @@ function slimSnapshot(s: any) {
 
 export function registerModerationRoutes(
   app: express.Express,
-  deps: { pool: Pool; guard: AdminGuard; schema: ModerationSchema; feedChanged: () => void }
+  deps: { pool: Pool; guard: AdminGuard; schema: ModerationSchema; feedChanged: () => void; progression?: Progression }
 ) {
   const { pool, guard, schema, feedChanged } = deps;
   const can = guard.requirePermission('content.moderate');
@@ -188,7 +189,7 @@ export function registerModerationRoutes(
       if (!reason) return res.status(400).json({ error: 'A reason of 3–500 characters is required.' });
 
       const out = await inTx(async (c) => {
-        const open = (await c.query(`SELECT id, target_owner_id FROM reports WHERE target_type = $1 AND target_id = $2 AND status = 'open' FOR UPDATE`, [targetType, targetId])).rows;
+        const open = (await c.query(`SELECT id, target_owner_id, reporter_id FROM reports WHERE target_type = $1 AND target_id = $2 AND status = 'open' FOR UPDATE`, [targetType, targetId])).rows;
         let ownerId: string | null = open[0]?.target_owner_id ?? null;
         let stored = '';
         let snapshot: Record<string, unknown> = {};
@@ -251,9 +252,12 @@ export function registerModerationRoutes(
           reason,
           details: { owner: ownerId, actionId: Number(actionId), reportsResolved: open.length },
         });
-        return { status: 200, body: { success: true, actionId: Number(actionId), action: stored, reportsResolved: open.length }, feed: stored !== 'dismiss' && targetType !== 'user' };
+        return { status: 200, body: { success: true, actionId: Number(actionId), action: stored, reportsResolved: open.length }, feed: stored !== 'dismiss' && targetType !== 'user', reporters: open.map((r) => r.reporter_id as string), resolvedStatus };
       });
       if (out.feed) feedChanged();
+      if (out.status === 200 && out.reporters?.length) {
+        await deps.progression?.onReportsResolved(out.reporters, out.resolvedStatus as 'actioned' | 'dismissed');
+      }
       res.status(out.status).json(out.body);
     })
   );

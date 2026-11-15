@@ -1,7 +1,7 @@
 import { lazy, Suspense } from 'react';
 import type { ReactNode } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
-import { LayoutDashboard, LineChart, Users as UsersIcon, Send, ShieldAlert, LogOut, ScrollText, Footprints, Map as MapIcon, Swords, Flag } from 'lucide-react';
+import { LayoutDashboard, LineChart, Users as UsersIcon, Send, ShieldAlert, LogOut, ScrollText, Footprints, Map as MapIcon, Swords, Flag, Trophy, Megaphone } from 'lucide-react';
 import { Badge, Notice } from '@strideclash/ui';
 import { AdminAuthProvider, useAdminAuth } from './context/AdminAuthContext';
 import AuthModal from './components/AuthModal';
@@ -15,6 +15,8 @@ import ActivityReview from './pages/ActivityReview';
 const Zones = lazy(() => import('./pages/Zones'));
 import Battles from './pages/Battles';
 import Moderation from './pages/Moderation';
+import Seasons from './pages/Seasons';
+import Campaigns from './pages/Campaigns';
 
 /**
  * Navigation is filtered by the signed-in admin's permissions for clarity only.
@@ -29,6 +31,8 @@ const NAV = [
   { to: '/activities', label: 'Activity review', icon: Footprints, permission: 'runs.review' },
   { to: '/zones', label: 'Zones', icon: MapIcon, permission: 'territories.manage' },
   { to: '/battles', label: 'Battles', icon: Swords, permission: 'battles.read' },
+  { to: '/seasons', label: 'Seasons', icon: Trophy, permission: 'seasons.manage' },
+  { to: '/campaigns', label: 'Campaigns', icon: Megaphone, permission: 'push.send' },
   { to: '/push', label: 'Push & announcements', icon: Send, permission: ['push.send', 'announcements.manage'] },
   { to: '/audit', label: 'Audit log', icon: ScrollText, permission: 'audit.read' },
 ];
@@ -100,6 +104,8 @@ const AdminLayout = () => {
           <Route path="/zones" element={<Guard permission="territories.manage"><Suspense fallback={<p className="muted">Loading map…</p>}><Zones /></Suspense></Guard>} />
           <Route path="/battles" element={<Guard permission="battles.read"><Battles /></Guard>} />
           <Route path="/moderation" element={<Guard permission="content.moderate"><Moderation /></Guard>} />
+          <Route path="/seasons" element={<Guard permission="seasons.manage"><Seasons /></Guard>} />
+          <Route path="/campaigns" element={<Guard permission="push.send"><Campaigns /></Guard>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>

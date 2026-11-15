@@ -5,7 +5,7 @@ import { api } from '../api';
 import { useApi } from '../useApi';
 import { usePageTitle } from '../components/Layout';
 import { LoadState } from '../components/shared';
-import { formatArea, formatCount, formatKm } from '../format';
+import { formatArea, formatCount, formatDate, formatKm } from '../format';
 
 const progressFmt = new Intl.NumberFormat('en', { maximumFractionDigits: 1 });
 import { usePortal } from './auth';
@@ -22,7 +22,8 @@ export default function Dashboard() {
   const [metric, setMetric] = useState('territory');
   const profile = useApi((s) => api.profile(user.id, s), [user.id]);
   const rank = useApi((s) => me.rank(metric, s), [me, metric]);
-  const achievements = useApi((s) => me.achievements(user.id, s), [me, user.id]);
+  const achievements = useApi((s) => me.achievementCatalogue(user.id, s), [me, user.id]);
+  const progress = useApi((s) => me.progress(s), [me]);
 
   const stats = profile.data?.stats;
   const earned = achievements.data?.filter((a) => a.earned).length ?? 0;
@@ -30,6 +31,23 @@ export default function Dashboard() {
   return (
     <>
       <h1 className="portal__title">Welcome back, {user.display_name}</h1>
+
+      {progress.data?.available && progress.data.level !== undefined && (
+        <section aria-labelledby="level-heading" className="portal__section" data-section="progress">
+          <h2 id="level-heading" className="portal__h2">Level {progress.data.level}</h2>
+          <Card className="rank-card">
+            <div className="muted small">{formatCount(progress.data.xp)} XP · next level at {formatCount(progress.data.nextLevelAt)} XP</div>
+            <div className="progress" role="progressbar" aria-label="Progress to the next level" aria-valuemin={progress.data.levelFloor} aria-valuemax={progress.data.nextLevelAt} aria-valuenow={progress.data.xp}>
+              <div className="progress__bar" style={{ width: `${Math.min(100, Math.max(0, ((progress.data.xp! - progress.data.levelFloor!) / Math.max(1, progress.data.nextLevelAt! - progress.data.levelFloor!)) * 100))}%` }} />
+            </div>
+            <div className="small">
+              Streak: {progress.data.streak?.current ?? 0} day(s) (best {progress.data.streak?.longest ?? 0}) · This week: {progress.data.week?.rank ? `#${progress.data.week.rank} of ${progress.data.week.rankedPlayers}` : 'not ranked yet'}
+              {progress.data.season ? ` · ${progress.data.season.name}: ${progress.data.season.rank ? `#${progress.data.season.rank}` : 'not ranked yet'}` : ''}
+            </div>
+            <p className="muted small" style={{ marginTop: 6 }}>{progress.data.policy}</p>
+          </Card>
+        </section>
+      )}
 
       <section aria-labelledby="totals-heading" className="portal__section">
         <h2 id="totals-heading" className="portal__h2">
@@ -129,6 +147,13 @@ export default function Dashboard() {
                   <div className="muted small">
                     {progressFmt.format(Math.min(a.progress, a.target))} / {progressFmt.format(a.target)}
                   </div>
+                  {(a.unlocked_at || a.xp_reward) ? (
+                    <div className="muted small">
+                      {a.unlocked_at ? `Unlocked ${formatDate(a.unlocked_at)}` : ''}
+                      {a.unlocked_at && a.xp_reward ? ' · ' : ''}
+                      {a.xp_reward ? `${a.xp_reward} XP` : ''}
+                    </div>
+                  ) : null}
                 </Card>
               );
             })}

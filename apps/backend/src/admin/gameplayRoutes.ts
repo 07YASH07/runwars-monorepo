@@ -11,6 +11,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { Territory } from '@runwars/shared';
 import { CURSOR_SQL, nextCursor, parseCursor, parseLimit } from '../routes/pagination';
 import type { GameplayRecords, ZoneSnapshot } from '../gameplay/records';
+import type { Progression } from '../progression/engine';
 import type { GameplaySchema } from '../gameplay/schema';
 import { boundsOf } from '../gameplay/verification';
 import type { AdminGuard } from './adminAuth';
@@ -45,6 +46,7 @@ export interface GameplayAdminDeps {
   records: GameplayRecords;
   /** Updates the live map after zones are removed or restored. */
   zonesChanged: (removedIds: string[], restored: Territory[]) => void;
+  progression?: Progression;
 }
 
 export function registerGameplayAdminRoutes(app: express.Express, deps: GameplayAdminDeps) {
@@ -220,9 +222,12 @@ export function registerGameplayAdminRoutes(app: express.Express, deps: Gameplay
           reason,
           details: { owner: run.user_id, before: run.verification_status, after: next, zonesRemoved: removed.map((z) => z.id) },
         });
-        return { status: 200, body: { success: true, status: next, zonesRemoved: removed.map((z) => z.id) }, removed };
+        return { status: 200, body: { success: true, status: next, zonesRemoved: removed.map((z) => z.id) }, removed, owner: run.user_id as string, runId: Number(run.id) };
       });
       if (result.removed?.length) zonesChanged(result.removed.map((z) => z.id), []);
+      if (result.status === 200 && result.owner) {
+        await deps.progression?.onRunReviewed(result.owner, result.runId!, decision, (result.removed || []).map((z) => z.id));
+      }
       res.status(result.status).json(result.body);
     })
   );
@@ -471,9 +476,10 @@ export function registerGameplayAdminRoutes(app: express.Express, deps: Gameplay
           reason,
           details: { outcome: b.outcome, winner: b.winner_id, loser: b.loser_id, zonesRemoved: removedIds, zonesRestored: restored.map((t) => t.id) },
         });
-        return { status: 200, body: { success: true, dispute_status: decision === 'overturn' ? 'overturned' : 'upheld', zonesRemoved: removedIds, zonesRestored: restored.map((t) => t.id) }, removedIds, restored };
+        return { status: 200, body: { success: true, dispute_status: decision === 'overturn' ? 'overturned' : 'upheld', zonesRemoved: removedIds, zonesRestored: restored.map((t) => t.id) }, removedIds, restored, battle: { battleId: Number(b.id), loserId: b.loser_id as string, winnerId: b.winner_id as string } };
       });
       if (out.removedIds?.length || out.restored?.length) zonesChanged(out.removedIds || [], out.restored || []);
+      if (out.status === 200 && out.battle) await deps.progression?.onDisputeResolved({ ...out.battle, decision });
       res.status(out.status).json(out.body);
     })
   );

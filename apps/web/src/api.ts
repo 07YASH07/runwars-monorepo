@@ -150,6 +150,27 @@ function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   return request<T>('GET', path, { signal });
 }
 
+export type RankPeriod = 'week' | 'month' | 'season';
+export type RankMetric = 'xp' | 'distance' | 'activities' | 'zones';
+
+export interface RankingRow {
+  rank: number;
+  id: string;
+  display_name: string | null;
+  color: string | null;
+  character_type: string | null;
+  value: number;
+}
+
+export interface Rankings {
+  available: boolean;
+  policy: string;
+  total?: number;
+  items: RankingRow[];
+  window?: { from: string; to: string };
+  season?: { id: number; name: string; state: string } | null;
+}
+
 export const api = {
   publicStats: (signal?: AbortSignal) => getJson<PublicStats>('/api/public/stats', signal),
   leaderboard: (activity: Activity, metric: Metric, signal?: AbortSignal) =>
@@ -159,6 +180,8 @@ export const api = {
     ),
   feed: (limit: number, offset: number, signal?: AbortSignal) =>
     getJson<FeedPost[]>(`/api/feed?limit=${limit}&offset=${offset}`, signal),
+  rankings: (period: RankPeriod, metric: RankMetric, offset: number, signal?: AbortSignal) =>
+    getJson<Rankings>(`/api/rankings?period=${period}&metric=${metric}&limit=20&offset=${offset}`, signal),
   announcements: (signal?: AbortSignal) => getJson<Announcement[]>('/api/announcements', signal),
   profile: (userId: string, signal?: AbortSignal) =>
     getJson<PlayerProfile>(`/api/profile/${encodeURIComponent(userId)}`, signal),

@@ -37,6 +37,9 @@ import { registerBattleRoutes } from './routes/battles';
 import { createModerationSchema } from './moderation/schema';
 import { registerModerationRoutes } from './admin/moderationRoutes';
 import { registerReportRoutes } from './routes/reports';
+import { createProgression } from './progression/engine';
+import { registerProgressionRoutes } from './routes/progression';
+import { registerProgressionAdminRoutes } from './admin/progressionRoutes';
 import {
   LivePlayerState,
   Territory,
@@ -127,6 +130,8 @@ const pool = new Pool({
 // Works before the migration too: nothing extra is stored until the tables exist.
 const gameplaySchema = createGameplaySchema(pool);
 const gameplayRecords = createGameplayRecords(pool, gameplaySchema);
+// Phase 8: XP, achievements, notifications (migrate-v10-progression.sql; off until applied).
+const progression = createProgression(pool);
 
 // Live, continuously-updated DB state (not a one-shot flag).
 let isDbConnected = false;
@@ -545,6 +550,9 @@ async function recordRun(payload: RunStopPayload): Promise<any> {
   } finally {
     ongoingDbWrites.delete(payload.userId);
   }
+  if (isDbConnected && typeof runId === 'number') {
+    await progression.onActivity(payload.userId, runId, verification.status, payload.distanceMeters);
+  }
 
   // Auto-create a feed post for this run
   if (runId && payload.distanceMeters > 0) {
@@ -700,6 +708,7 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
       defenderValue: defenderDistance,
       attackerWins,
     });
+    await progression.onBattle({ battleId, winnerId: winner, loserId: loser, attackerWon: attackerWins });
 
     if (attackerWins) {
       // Delete loser's territory
@@ -758,6 +767,7 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
     area: newTerritory.areaSquareMeters,
     activityType: newTerritory.activityType || 'run',
   });
+  await progression.onZoneClaimed(newTerritory.userId, newTerritory.id, runId);
 
   // Auto-create a feed post for this claim
   try {
@@ -1006,6 +1016,7 @@ registerGameplayAdminRoutes(app, {
   guard: adminGuard,
   schema: gameplaySchema,
   records: gameplayRecords,
+  progression,
   zonesChanged: (removedIds, restored) => {
     for (const id of removedIds) territoriesCache.delete(id);
     for (const t of restored) territoriesCache.set(t.id, t);
@@ -1017,7 +1028,11 @@ registerBattleRoutes(app, { pool, requireAuth, schema: gameplaySchema });
 // Reports and content moderation (Phase 7; needs migrate-v9-moderation.sql).
 const moderationSchema = createModerationSchema(pool);
 registerReportRoutes(app, { pool, requireAuth, schema: moderationSchema });
-registerModerationRoutes(app, { pool, guard: adminGuard, schema: moderationSchema, feedChanged: () => io.emit('feed:updated') });
+registerModerationRoutes(app, { pool, guard: adminGuard, schema: moderationSchema, feedChanged: () => io.emit('feed:updated'), progression });
+
+// XP, levels, seasons, achievements, notifications and campaigns (Phase 8).
+registerProgressionRoutes(app, { pool, progression, requireAuth, optionalAuth });
+registerProgressionAdminRoutes(app, { pool, guard: adminGuard, progression });
 
 // --- Phase 2: Social REST Routes ---
 

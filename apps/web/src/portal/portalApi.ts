@@ -74,6 +74,33 @@ export interface ReportPage extends Page<MyReport> {
   available: boolean;
 }
 
+export interface Progress {
+  available: boolean;
+  policy: string;
+  xp?: number;
+  level?: number;
+  levelFloor?: number;
+  nextLevelAt?: number;
+  streak?: { current: number; longest: number };
+  week?: { rank: number | null; xp: number; rankedPlayers: number };
+  season?: { id: number; name: string; endsAt: string; rank: number | null; xp: number } | null;
+}
+
+export interface AppNotification {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  link: string | null;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface NotificationPage extends Page<AppNotification> {
+  available: boolean;
+  unread: number;
+}
+
 export interface BattlePage extends Page<Battle> {
   available: boolean;
 }
@@ -112,6 +139,23 @@ export interface Achievement {
   progress: number;
   target: number;
   earned: boolean;
+  /** Catalogue only (Phase 8): when it was unlocked and the XP it awards. */
+  unlocked_at?: string | null;
+  xp_reward?: number;
+  category?: string;
+}
+
+interface CatalogueItem {
+  code: string;
+  title: string;
+  description: string;
+  icon: string;
+  category: string;
+  threshold: number;
+  xp_reward: number;
+  progress: number;
+  earned: boolean;
+  unlocked_at: string | null;
 }
 
 export interface Comment {
@@ -191,6 +235,24 @@ export function portalApi(token: string) {
       request<{ id: number; status: string }>('POST', '/api/reports', { token, body: { targetType, targetId, reason, details } }),
     myReports: (cursor: string | null, limit = 20, signal?: AbortSignal) =>
       request<ReportPage>('GET', `/api/me/reports${q(cursor, limit)}`, { token, signal }),
+    notifications: (cursor: string | null, limit = 20, signal?: AbortSignal) =>
+      request<NotificationPage>('GET', `/api/me/notifications${q(cursor, limit)}`, { token, signal }),
+    unreadCount: (signal?: AbortSignal) =>
+      request<{ available: boolean; unread: number }>('GET', '/api/me/notifications/unread-count', { token, signal }),
+    markRead: (body: { ids?: number[]; all?: boolean }) =>
+      request<{ updated: number }>('POST', '/api/me/notifications/read', { token, body }),
+    progress: (signal?: AbortSignal) => request<Progress>('GET', '/api/me/progress', { token, signal }),
+    /** Full achievement catalogue (Phase 8); falls back to the original 9 achievements before migrate-v10. */
+    achievementCatalogue: async (userId: string, signal?: AbortSignal): Promise<Achievement[]> => {
+      const c = await request<{ available: boolean; items: CatalogueItem[] }>('GET', '/api/me/achievements', { token, signal }).catch(() => null);
+      if (c?.available) {
+        return c.items.map((i) => ({
+          id: i.code, icon: i.icon, title: i.title, description: i.description, progress: i.progress,
+          target: i.threshold, earned: i.earned, unlocked_at: i.unlocked_at, xp_reward: i.xp_reward, category: i.category,
+        }));
+      }
+      return request<Achievement[]>('GET', `/api/profile/${encodeURIComponent(userId)}/achievements`, { token, signal });
+    },
     updateProfile: (body: { displayName?: string; bio?: string; characterType?: string; color?: string }) =>
       request<{ success: boolean }>('POST', '/api/profile/update', { token, body }),
   };

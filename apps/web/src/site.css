@@ -872,3 +872,82 @@ main:focus {
 .player__report {
   margin-top: 8px;
 }
+
+/* Notifications */
+.bell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--sc-border-strong);
+  font-size: 18px;
+  text-decoration: none;
+  margin-left: auto;
+}
+
+.bell:hover {
+  text-decoration: none;
+  border-color: var(--sc-secondary);
+}
+
+.bell__count {
+  position: absolute;
+  top: -4px;
+  right: -6px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--sc-radius-pill);
+  background: var(--sc-danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.notif {
+  padding: 0;
+}
+
+.notif--unread {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--sc-bg-elevated);
+}
+
+.notif__button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  padding: 16px 18px;
+  cursor: pointer;
+  border-radius: var(--sc-radius-md);
+}
+
+.notif__title {
+  font-weight: 800;
+}
+
+.notif__body {
+  color: var(--sc-text-secondary);
+}
+
+.period-tabs {
+  margin: 16px 0 8px;
+}

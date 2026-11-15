@@ -496,3 +496,16 @@
   border-radius: var(--sc-radius-sm);
   margin-top: 6px;
 }
+
+/* Phase 8: seasons and campaigns */
+.season-form,
+.campaign-form {
+  max-width: 720px;
+  padding: 20px;
+}
+
+.season-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}

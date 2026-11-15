@@ -78,6 +78,7 @@ before(async () => {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       PORT: String(PORT), DATABASE_URL: DB_URL, JWT_SECRET, ADMIN_SECRET_KEY: ADMIN_KEY,
       LOCAL_DB_DIR: tmpStore, FIREBASE_STORAGE_BUCKET: BUCKET,
+      EXPO_PUSH_DISABLED: '1', // campaigns count push targets but never contact Expo in tests
     },
   });
   server.stdout.on('data', d => { serverLog += d; });
@@ -1417,4 +1418,248 @@ test('before migrate-v9: reporting and moderation say they are not available yet
   const queue = await api('GET', '/api/admin/moderation/queue', as('moderator'));
   assert.equal(queue.body.code, 'MODERATION_MIGRATION_PENDING');
   assert.equal((await api('GET', '/api/feed?limit=5')).status, 200, 'feed unaffected');
+});
+
+// ─── Phase 8: XP, levels, achievements, rankings, seasons, notifications ──────
+
+const V10 = !process.env.SKIP_V10;
+const t8 = (name, fn) => test(name, { skip: (!V10 || !V8) && 'migrate-v10 (and v8) not applied in this run' }, fn);
+const xpOf = async (id) => (await sql('SELECT COALESCE(SUM(amount),0)::int xp FROM xp_events WHERE user_id = $1', [id]))[0].xp;
+const notesOf = async (id) => sql('SELECT kind, title, body, link FROM notifications WHERE user_id = $1 ORDER BY id', [id]);
+const p8 = {};
+const ARENA8 = { lat: ARENA6.lat - 0.6, lng: ARENA6.lng };
+
+t8('xp: a verified activity earns XP, unlocks First Steps, and notifies', async () => {
+  p8.a = await makePlayer('xp-runner');
+  const r = await api('POST', '/api/runs', { token: p8.a.userToken, body: { routePoints: loop({ lat: ARENA8.lat }), activityType: 'run' } });
+  assert.equal(r.body.verification.status, 'verified');
+  const ev = await sql(`SELECT kind, amount, source_id FROM xp_events WHERE user_id = $1 ORDER BY id`, [p8.a.id]);
+  const km = r.body.distanceMeters / 1000;
+  assert.deepEqual(ev.map(e => e.kind), ['activity', 'achievement'], JSON.stringify(ev));
+  assert.equal(ev[0].amount, Math.min(200, 10 + Math.round(km * 10)));
+  assert.equal(ev[0].source_id, String(r.body.runId));
+  assert.equal(ev[1].amount, 20, 'First Steps reward');
+  const notes = await notesOf(p8.a.id);
+  assert.ok(notes.some(n => n.kind === 'achievement' && n.title.includes('First Steps')));
+  const prog = await api('GET', '/api/me/progress', { token: p8.a.userToken });
+  assert.equal(prog.status, 200);
+  assert.equal(prog.body.available, true);
+  assert.equal(prog.body.xp, await xpOf(p8.a.id));
+  assert.equal(prog.body.level, 1);
+  assert.equal(prog.body.nextLevelAt, 100);
+  assert.equal(prog.body.streak.current, 1);
+  assert.ok(prog.body.week.rank >= 1);
+  assert.ok(/verified activities only/.test(prog.body.policy));
+});
+
+t8('xp: crossing 100 XP levels up with a notification; zones earn XP', async () => {
+  const before = await xpOf(p8.a.id);
+  const long = Array.from({ length: 101 }, (_, i) => ({ latitude: ARENA8.lat + 0.05 + i * 0.0009, longitude: ARENA8.lng, timestamp: Date.now() - 5e6 + i * 30000 }));
+  await api('POST', '/api/runs', { token: p8.a.userToken, body: { routePoints: long, activityType: 'run' } });
+  const claim = await api('POST', '/api/runs', { token: p8.a.userToken, body: { routePoints: loop({ lat: ARENA8.lat + 0.1, start: Date.now() - 4e6 }), activityType: 'run', claim: { color: '#22C55E' } } });
+  assert.equal(claim.body.claim, 'claimed');
+  const zoneXp = await sql(`SELECT amount FROM xp_events WHERE user_id = $1 AND kind = 'zone_claimed'`, [p8.a.id]);
+  assert.deepEqual(zoneXp.map(z => z.amount), [25]);
+  const after = await xpOf(p8.a.id);
+  assert.ok(after >= 100 && after > before);
+  const notes = await notesOf(p8.a.id);
+  assert.ok(notes.some(n => n.kind === 'level_up' && /Level [2-9] reached/.test(n.title)), JSON.stringify(notes.map(n => n.title)));
+  assert.ok(notes.some(n => n.title.includes('10K Club')), '10 km achievement');
+  assert.ok(notes.some(n => n.title.includes('Long Haul')), '5 km single activity achievement');
+  const ach = await api('GET', '/api/me/achievements', { token: p8.a.userToken });
+  assert.equal(ach.body.items.length, 18);
+  const byCode = Object.fromEntries(ach.body.items.map(a => [a.code, a]));
+  assert.equal(byCode.first_run.earned, true);
+  assert.equal(byCode.km_10.earned, true);
+  assert.equal(byCode.first_zone.earned, true);
+  assert.equal(byCode.km_500.earned, false);
+  assert.ok(byCode.km_500.progress > 10 && byCode.km_500.progress < 500);
+});
+
+t8('xp: flagged activities earn nothing until approved; rejection reverses XP', async () => {
+  for (const role of ['moderator', 'admin']) staff[role].adminToken = (await adminLogin(staff[role])).body.token;
+  const p = await makePlayer('xp-flagged');
+  const jumpy = loop({ lat: ARENA8.lat + 0.2 });
+  jumpy[6] = { ...jumpy[6], latitude: jumpy[6].latitude + 0.003 };
+  const f = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: jumpy, activityType: 'run' } });
+  assert.equal(f.body.verification.status, 'flagged');
+  assert.equal((await sql(`SELECT COUNT(*)::int n FROM xp_events WHERE user_id = $1 AND kind = 'activity'`, [p.id]))[0].n, 0, 'no XP while flagged');
+  const ok = await api('POST', `/api/admin/runs/${f.body.runId}/review`, { ...as('moderator'), body: { decision: 'verify', reason: 'GPS glitch, legit run' } });
+  assert.equal(ok.status, 200);
+  assert.equal((await sql(`SELECT COUNT(*)::int n FROM xp_events WHERE user_id = $1 AND kind = 'activity'`, [p.id]))[0].n, 1, 'XP after approval');
+  assert.ok((await notesOf(p.id)).some(n => n.title === 'Activity approved'));
+  // A verified activity later rejected loses its XP through a reversal entry.
+  const v = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: loop({ lat: ARENA8.lat + 0.25, start: Date.now() - 2e6 }), activityType: 'run' } });
+  const xpBefore = await xpOf(p.id);
+  const rej = await api('POST', `/api/admin/runs/${v.body.runId}/review`, { ...as('moderator'), body: { decision: 'reject', reason: 'Shared account' } });
+  assert.equal(rej.status, 200);
+  const rev = await sql(`SELECT amount, reverses_event_id FROM xp_events WHERE user_id = $1 AND kind = 'reversal'`, [p.id]);
+  assert.equal(rev.length, 1);
+  assert.ok(rev[0].amount < 0 && rev[0].reverses_event_id);
+  assert.equal(await xpOf(p.id), xpBefore + rev[0].amount);
+  assert.ok((await notesOf(p.id)).some(n => n.title === 'Activity not counted' && /XP removed/.test(n.body)));
+  let blocked = false;
+  try { await sql(`INSERT INTO xp_events (user_id, kind, amount, source_type, source_id, reverses_event_id) VALUES ($1, 'reversal', -1, 'run', 'x', $2)`, [p.id, rev[0].reverses_event_id]); } catch { blocked = true; }
+  assert.ok(blocked, 'an award can be reversed only once');
+});
+
+t8('xp: battles award the winner, notify both, and an overturn reverses the award', async () => {
+  const w = await makePlayer('xp-winner');
+  const l = await makePlayer('xp-loser');
+  await addDistance(l, 2);
+  await api('POST', '/api/runs', { token: l.userToken, body: { routePoints: loop({ lat: ARENA8.lat + 0.3, start: Date.now() - 9e6 }), activityType: 'run', claim: { color: '#22C55E' } } });
+  await addDistance(w, 6);
+  const atk = await api('POST', '/api/runs', { token: w.userToken, body: { routePoints: loop({ lat: ARENA8.lat + 0.3, start: Date.now() - 8e6 }), activityType: 'run', claim: { color: '#EF4444' } } });
+  assert.equal(atk.body.claim, 'claimed');
+  const [b] = await sql(`SELECT id FROM battles WHERE attacker_id = $1`, [w.id]);
+  const won = await sql(`SELECT amount FROM xp_events WHERE user_id = $1 AND kind = 'battle_won' AND source_id = $2`, [w.id, String(b.id)]);
+  assert.deepEqual(won.map(x => x.amount), [50]);
+  assert.ok((await notesOf(w.id)).some(n => n.kind === 'battle_won'));
+  assert.ok((await notesOf(l.id)).some(n => n.kind === 'battle_lost' && n.link === '/app/battles'));
+  assert.equal((await api('POST', `/api/battles/${b.id}/dispute`, { token: l.userToken, body: { reason: 'Clearly cycled during a run' } })).status, 200);
+  assert.equal((await api('POST', `/api/admin/battles/${b.id}/resolve`, { ...as('moderator'), body: { decision: 'overturn', reason: 'Cycling speed' } })).status, 200);
+  const rev = await sql(`SELECT amount FROM xp_events WHERE user_id = $1 AND kind = 'reversal' AND source_id = $2`, [w.id, String(b.id)]);
+  assert.deepEqual(rev.map(x => x.amount), [-50]);
+  assert.ok((await notesOf(l.id)).some(n => n.kind === 'dispute_resolved' && n.title === 'Your dispute was accepted'));
+});
+
+test('notifications: reporters hear back when their report is resolved', { skip: (!V10 || !V8 || !V9) && 'needs v8, v9 and v10' }, async () => {
+  const notes = await notesOf(mod7.r1.id);
+  assert.ok(notes.some(n => n.kind === 'report_resolved' && /took action/.test(n.body)), JSON.stringify(notes));
+});
+
+t8('rankings: weekly XP ranking matches the ledger, hides suspended players, paginates', async () => {
+  const r = await api('GET', '/api/rankings?period=week&metric=xp&limit=50', { token: p8.a.userToken });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.available, true);
+  const me = r.body.items.find(i => i.id === p8.a.id);
+  assert.ok(me, 'ranked');
+  assert.equal(me.value, await xpOf(p8.a.id));
+  assert.equal(r.body.me.rank, me.rank);
+  const values = r.body.items.map(i => i.value);
+  assert.deepEqual(values, [...values].sort((x, y) => y - x));
+  assert.ok(!JSON.stringify(r.body).includes('email'));
+  // Suspended players are hidden from public rankings.
+  await sql(`UPDATE users SET status = 'suspended' WHERE id = $1`, [p8.a.id]);
+  const hidden = await api('GET', '/api/rankings?period=week&metric=xp&limit=50');
+  assert.ok(!hidden.body.items.some(i => i.id === p8.a.id));
+  await sql(`UPDATE users SET status = 'active' WHERE id = $1`, [p8.a.id]);
+  // Distance ranking counts verified activities only.
+  const dist = await api('GET', '/api/rankings?period=week&metric=distance&limit=50');
+  const [db] = await sql(`SELECT COUNT(DISTINCT r.user_id)::int n FROM runs r JOIN users u ON u.id = r.user_id
+                          WHERE r.verification_status = 'verified' AND r.created_at >= date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                            AND COALESCE(u.status, 'active') = 'active' AND r.distance_meters > 0`);
+  assert.equal(dist.body.total, db.n);
+  const pageA = await api('GET', '/api/rankings?period=week&metric=xp&limit=2&offset=0');
+  const pageB = await api('GET', '/api/rankings?period=week&metric=xp&limit=2&offset=2');
+  assert.equal(pageA.body.items.length, 2);
+  assert.ok(pageB.body.items.every(i => !pageA.body.items.some(a => a.id === i.id)));
+  assert.equal((await api('GET', '/api/rankings?period=year')).status, 400);
+  assert.equal((await api('GET', '/api/rankings?period=season')).status, 404, 'no active season yet');
+  assert.equal((await api('GET', '/api/rankings?period=month&metric=password')).body.metric, 'xp', 'unknown metric falls back');
+});
+
+t8('seasons: only seasons.manage, no overlaps, live then finalized standings', async () => {
+  assert.equal((await api('GET', '/api/admin/seasons', as('moderator'))).status, 403);
+  const now = Date.now();
+  const bad = await api('POST', '/api/admin/seasons', { ...as('admin'), body: { name: 'Bad', startsAt: new Date(now).toISOString(), endsAt: new Date(now - 1000).toISOString() } });
+  assert.equal(bad.status, 400);
+  const s = await api('POST', '/api/admin/seasons', { ...as('admin'), body: { name: 'Season Test', startsAt: new Date(now - 3600e3).toISOString(), endsAt: new Date(now + 30 * 86400e3).toISOString() } });
+  assert.equal(s.status, 201, JSON.stringify(s.body));
+  assert.equal(s.body.state, 'active');
+  const clash = await api('POST', '/api/admin/seasons', { ...as('admin'), body: { name: 'Clash', startsAt: new Date(now + 86400e3).toISOString(), endsAt: new Date(now + 40 * 86400e3).toISOString() } });
+  assert.equal(clash.body.code, 'OVERLAP');
+  assert.equal((await api('PATCH', `/api/admin/seasons/${s.body.id}`, { ...as('admin'), body: { startsAt: new Date(now - 7200e3).toISOString() } })).body.code, 'STARTED');
+  const pub = await api('GET', '/api/seasons');
+  assert.equal(pub.body.current.id, s.body.id);
+  const live = await api('GET', '/api/rankings?period=season&metric=xp&limit=50');
+  assert.equal(live.status, 200);
+  assert.equal(live.body.season.state, 'active');
+  assert.ok(live.body.items.length > 0);
+  assert.equal((await api('POST', `/api/admin/seasons/${s.body.id}/finalize`, as('admin'))).body.code, 'NOT_ENDED');
+  // End the season (fixture), then finalize.
+  await sql(`UPDATE seasons SET ends_at = NOW() + interval '1 second' WHERE id = $1`, [s.body.id]);
+  await new Promise(r => setTimeout(r, 1500));
+  const fin = await api('POST', `/api/admin/seasons/${s.body.id}/finalize`, as('admin'));
+  assert.equal(fin.status, 200, JSON.stringify(fin.body));
+  assert.equal(fin.body.participants, live.body.total);
+  const top = (await sql(`SELECT user_id, rank, xp FROM season_standings WHERE season_id = $1 ORDER BY rank LIMIT 1`, [s.body.id]))[0];
+  assert.equal(top.rank, 1);
+  assert.ok((await notesOf(top.user_id)).some(n => n.kind === 'season_final' && /You finished #1/.test(n.body)));
+  const frozen = await api('GET', `/api/rankings?period=season&season=${s.body.id}&metric=xp`);
+  assert.equal(frozen.body.season.state, 'finalized');
+  assert.equal(frozen.body.items[0].id, top.user_id);
+  assert.equal((await api('POST', `/api/admin/seasons/${s.body.id}/finalize`, as('admin'))).body.code, 'ALREADY_FINAL');
+  assert.equal((await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action LIKE 'season.%' AND target_id = $1`, [String(s.body.id)]))[0].n, 2);
+});
+
+t8('notifications: inbox is private, paginated, and can be marked read', async () => {
+  const mine = await api('GET', '/api/me/notifications?limit=2', { token: p8.a.userToken });
+  assert.equal(mine.status, 200);
+  assert.equal(mine.body.items.length, 2);
+  assert.ok(mine.body.nextCursor && mine.body.unread >= 2);
+  const other = await makePlayer('nosy');
+  const tryOthers = await api('POST', '/api/me/notifications/read', { token: other.userToken, body: { ids: mine.body.items.map(n => n.id) } });
+  assert.equal(tryOthers.body.updated, 0, 'cannot mark someone else’s notifications');
+  const one = await api('POST', '/api/me/notifications/read', { token: p8.a.userToken, body: { ids: [mine.body.items[0].id] } });
+  assert.equal(one.body.updated, 1);
+  const count = await api('GET', '/api/me/notifications/unread-count', { token: p8.a.userToken });
+  assert.equal(count.body.unread, mine.body.unread - 1);
+  await api('POST', '/api/me/notifications/read', { token: p8.a.userToken, body: { all: true } });
+  assert.equal((await api('GET', '/api/me/notifications/unread-count', { token: p8.a.userToken })).body.unread, 0);
+  assert.equal((await api('POST', '/api/me/notifications/read', { token: p8.a.userToken, body: {} })).status, 400);
+  assert.equal((await api('GET', '/api/me/notifications')).status, 401);
+});
+
+t8('campaigns: preview, confirm the count, deliver in-app, keep history', async () => {
+  assert.equal((await api('POST', '/api/admin/campaigns/preview', { ...as('analyst'), body: { audience: {} } })).status, 403);
+  const pv = await api('POST', '/api/admin/campaigns/preview', { ...as('admin'), body: { audience: { activeDays: 7, minLevel: 2 } } });
+  assert.equal(pv.status, 200, JSON.stringify(pv.body));
+  assert.ok(pv.body.recipients >= 1);
+  assert.equal(pv.body.pushDisabled, true);
+  const [db] = await sql(`SELECT COUNT(*)::int n FROM users u WHERE COALESCE(u.status, 'active') = 'active'
+      AND (EXISTS (SELECT 1 FROM runs r WHERE r.user_id = u.id AND r.created_at > NOW() - interval '7 days') OR EXISTS (SELECT 1 FROM posts p WHERE p.user_id = u.id AND p.created_at > NOW() - interval '7 days'))
+      AND (SELECT COALESCE(SUM(amount), 0) FROM xp_events x WHERE x.user_id = u.id) >= 100`);
+  assert.equal(pv.body.recipients, db.n, 'preview count matches the database');
+  const body = { title: 'Weekend challenge', body: 'Double up this weekend!', link: '/leaderboard', audience: { activeDays: 7, minLevel: 2 } };
+  assert.equal((await api('POST', '/api/admin/campaigns', { ...as('admin'), body })).body.code, 'AUDIENCE_CHANGED', 'count must be confirmed');
+  assert.equal((await api('POST', '/api/admin/campaigns', { ...as('admin'), body: { ...body, link: 'https://evil.example', expectedRecipients: pv.body.recipients } })).status, 400);
+  const sent = await api('POST', '/api/admin/campaigns', { ...as('admin'), body: { ...body, expectedRecipients: pv.body.recipients } });
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  assert.equal(sent.body.recipients, pv.body.recipients);
+  assert.equal(sent.body.pushDisabled, true);
+  const delivered = await sql(`SELECT COUNT(*)::int n FROM notifications WHERE campaign_id = $1 AND kind = 'campaign'`, [sent.body.id]);
+  assert.equal(delivered[0].n, pv.body.recipients);
+  assert.ok((await notesOf(p8.a.id)).some(n => n.title === 'Weekend challenge' && n.link === '/leaderboard'));
+  const hist = await api('GET', '/api/admin/campaigns', as('admin'));
+  assert.equal(hist.body.items[0].id, sent.body.id);
+  assert.equal(hist.body.items[0].created_by_name.length > 0, true);
+  assert.equal((await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action = 'campaign.send' AND target_id = $1`, [String(sent.body.id)]))[0].n, 1);
+});
+
+t8('xp backfill script: dry run by default, idempotent when applied', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const script = path.join(here, '..', 'scripts', 'backfill-xp.js');
+  const p = await makePlayer('legacy');
+  await sql(`INSERT INTO runs (user_id, route_points, distance_meters, activity_type) VALUES ($1, '[]', 4200, 'run')`, [p.id]); // pre-verification row
+  const run = (...a) => spawnSync(process.execPath, [script, ...a], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, DATABASE_URL: DB_URL }, encoding: 'utf8' });
+  const dry = run();
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /dry run/i);
+  assert.equal(await xpOf(p.id), 0);
+  assert.equal(run('--apply').status, 0);
+  assert.equal(await xpOf(p.id), 52, '10 + 4.2 km × 10');
+  assert.equal(run('--apply').status, 0);
+  assert.equal(await xpOf(p.id), 52, 'second run awards nothing');
+});
+
+test('before migrate-v10: progression endpoints say they are unavailable and gameplay still works', { skip: V10 && 'only runs without migrate-v10' }, async () => {
+  const p = await makePlayer('prev10');
+  const r = await api('POST', '/api/runs', { token: p.userToken, body: { routePoints: loop({ lat: ARENA6.lat - 0.7 }), activityType: 'run' } });
+  assert.equal(r.status, 201);
+  assert.equal((await api('GET', '/api/rankings?period=week')).body.available, false);
+  assert.equal((await api('GET', '/api/me/progress', { token: p.userToken })).body.available, false);
+  assert.equal((await api('GET', '/api/me/notifications', { token: p.userToken })).body.available, false);
+  staff.admin.adminToken = (await adminLogin(staff.admin)).body.token;
+  assert.equal((await api('GET', '/api/admin/seasons', as('admin'))).body.code, 'PROGRESSION_MIGRATION_PENDING');
 });

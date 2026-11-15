@@ -1,6 +1,6 @@
 # StrideClash Platform — Phase 1 Audit & Architecture Plan
 
-Date: 2026-11-15 · Branch: `v2-dev` (HEAD `69b031c`) · Status: **Phases 1–6 committed locally (a45c498, 3987349, e024ed7, 912f067, 7aa76b4; not deployed) · Phase 7 implemented locally, uncommitted · migrations v6–v9 tested only on throwaway databases**
+Date: 2026-11-15 · Branch: `v2-dev` (HEAD `69b031c`) · Status: **Phases 1–7 committed locally (latest 0950484; not deployed) · Phase 8 implemented locally, uncommitted · migrations v6–v10 tested only on throwaway databases**
 
 ---
 
@@ -100,7 +100,7 @@ Indexes and pagination (keyset on `created_at,id`) ship with each table. Migrati
 | **5 — Admin dashboard** ✅ built locally; v7 index migration awaits approval | Real DAU/WAU/MAU, runs, distance, territories, posts, growth charts | Existing `/api/admin/stats`, `/analytics`, `/heatmap` | Paginated, indexed aggregate queries | — |
 | **6 — User/run/territory/battle mgmt** ✅ built locally; v8 migration awaits approval | Suspend/ban with reasons, run review + flags, territory map/edit/history, battle history/disputes | Existing user inspector, run anti-cheat | Battles persisted (fixes A5) | Migration (Phase 6 objects) |
 | **7 — Community & moderation** ✅ built locally (website reporting; Android Report button awaits approval); v9 migration awaits approval | Reports, content removal, moderation history; user-side "report" in app & web | Existing posts/comments | Report flow + moderation queue | Migration; small mobile update |
-| **8 — Rankings, XP, achievements, notifications** | Weekly/monthly/seasonal ranks, XP/levels, streaks, achievement catalogue, in-app notifications, push campaigns with targeting + history | Existing leaderboard, 3 achievements, push broadcaster | Mobile + web UI for each | Migration; mobile release |
+| **8 — Rankings, XP, achievements, notifications** ✅ built locally (website + admin; Android display needs an app release); v10 migration and XP backfill await approval | Weekly/monthly/seasonal ranks, XP/levels, streaks, achievement catalogue, in-app notifications, push campaigns with targeting + history | Existing leaderboard, 3 achievements, push broadcaster | Mobile + web UI for each | Migration; mobile release |
 | **9 — Security & testing** | Rate limiting, helmet, CORS allow-list, validation (zod), upload checks, session expiry, secure account deletion, release keystore (A9) | Existing auth, Storage rules | Pen-test checklist; integration tests per module | Deploy Storage rules; new keystore = reinstall for testers |
 | **10 — Production readiness** | Monitoring, backups, staging service, runbooks | — | Staging Render service + separate DB for pre-release testing | New Render services |
 | **Later** | Clubs, team battles, tournaments, DMs/group chat, events, monetisation infrastructure (inactive) | — | Designed behind feature flags | Payments only with explicit approval |
