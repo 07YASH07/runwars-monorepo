@@ -1,39 +1,105 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+/**
+ * Admin session. Each admin signs in with their own StrideClash account; the
+ * server returns a 30-minute admin token, renewed automatically while the tab
+ * is open (at most 8 hours after sign-in). The token lives in sessionStorage
+ * only, so closing the tab ends the session. Any 401 signs the admin out.
+ */
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
+import { ADMIN_UNAUTHORIZED_EVENT, adminRequest } from '../adminApi';
+import type { AdminProfile } from '../adminApi';
+
+const KEY = 'strideclash.admin-session';
+
+interface Session {
+  token: string;
+  expiresAt: string;
+  admin: AdminProfile;
+}
 
 interface AuthContextType {
+  session: Session | null;
   token: string | null;
-  login: (secret: string) => void;
+  admin: AdminProfile | null;
+  login: (email: string, password: string) => Promise<void>;
   logout: () => void;
+  can: (permission: string) => boolean;
+  /** Authenticated request helper bound to the current session. */
+  request: <T>(method: string, path: string, opts?: { body?: unknown; signal?: AbortSignal }) => Promise<T>;
 }
 
 const AdminAuthContext = createContext<AuthContextType | undefined>(undefined);
 
-export const AdminAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [token, setToken] = useState<string | null>(null);
+function readSession(): Session | null {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(KEY) || 'null');
+    return s && typeof s.token === 'string' && s.admin?.id && Date.parse(s.expiresAt) > Date.now() ? s : null;
+  } catch {
+    return null;
+  }
+}
 
-  useEffect(() => {
-    const savedToken = localStorage.getItem('strideclash_admin_token');
-    if (savedToken) {
-      setToken(savedToken);
-    }
+export function AdminAuthProvider({ children }: { children: ReactNode }) {
+  const [session, setSession] = useState<Session | null>(() => readSession());
+
+  const apply = useCallback((s: Session | null) => {
+    if (s) sessionStorage.setItem(KEY, JSON.stringify(s));
+    else sessionStorage.removeItem(KEY);
+    // The old shared-secret panel stored its key here; make sure it is gone.
+    localStorage.removeItem('strideclash_admin_token');
+    setSession(s);
   }, []);
 
-  const login = (secret: string) => {
-    localStorage.setItem('strideclash_admin_token', secret);
-    setToken(secret);
-  };
+  // Validate a restored session and pick up role changes made since sign-in.
+  useEffect(() => {
+    const s = readSession();
+    if (!s) return;
+    adminRequest<{ admin: AdminProfile }>('GET', '/api/admin/session', { token: s.token }).then(
+      (r) => apply({ ...s, admin: r.admin }),
+      () => apply(null)
+    );
+  }, [apply]);
 
-  const logout = () => {
-    localStorage.removeItem('strideclash_admin_token');
-    setToken(null);
-  };
+  useEffect(() => {
+    const onUnauthorized = () => apply(null);
+    window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [apply]);
 
-  return (
-    <AdminAuthContext.Provider value={{ token, login, logout }}>
-      {children}
-    </AdminAuthContext.Provider>
+  // Renew the 30-minute token shortly before it expires.
+  useEffect(() => {
+    if (!session) return;
+    const ms = Math.max(5_000, Date.parse(session.expiresAt) - Date.now() - 2 * 60_000);
+    const t = setTimeout(() => {
+      adminRequest<{ token: string; expiresAt: string }>('POST', '/api/admin/session/refresh', { token: session.token }).then(
+        (r) => apply({ ...session, token: r.token, expiresAt: r.expiresAt }),
+        () => apply(null) // past the 8-hour limit or access removed: sign in again
+      );
+    }, ms);
+    return () => clearTimeout(t);
+  }, [session, apply]);
+
+  const value = useMemo<AuthContextType>(
+    () => ({
+      session,
+      token: session?.token ?? null,
+      admin: session?.admin ?? null,
+      login: async (email, password) => {
+        const r = await adminRequest<Session>('POST', '/api/admin/session', { body: { email, password } });
+        apply(r);
+      },
+      logout: () => {
+        if (session) adminRequest('POST', '/api/admin/session/logout', { token: session.token }).catch(() => {});
+        apply(null);
+      },
+      can: (permission) => !!session?.admin.permissions.includes(permission),
+      request: (method, path, opts = {}) => adminRequest(method, path, { ...opts, token: session?.token }),
+    }),
+    [session, apply]
   );
-};
+
+  return <AdminAuthContext.Provider value={value}>{children}</AdminAuthContext.Provider>;
+}
 
 export const useAdminAuth = () => {
   const context = useContext(AdminAuthContext);

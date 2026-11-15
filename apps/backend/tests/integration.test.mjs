@@ -189,10 +189,11 @@ test('every protected write endpoint rejects anonymous requests', async () => {
   }
 });
 
-test('admin API rejects the public default key and accepts the configured one', async () => {
+test('admin API: the old shared admin key is no longer accepted', async () => {
+  // ADMIN_SECRET_KEY is still set in this server's environment, and must be ignored.
   assert.equal((await api('GET', '/api/admin/stats', { headers: { 'x-admin-token': 'default_admin_secret_key_change_me' } })).status, 401);
+  assert.equal((await api('GET', '/api/admin/stats', { headers: { 'x-admin-token': ADMIN_KEY } })).status, 401);
   assert.equal((await api('GET', '/api/admin/stats')).status, 401);
-  assert.equal((await api('GET', '/api/admin/stats', { headers: { 'x-admin-token': ADMIN_KEY } })).status, 200);
 });
 
 // ─── Social ───────────────────────────────────────────────────────────────────
@@ -519,4 +520,269 @@ test('profile: an empty bio clears it; omitted fields are kept', async () => {
   const q = (await api('GET', `/api/profile/${B.id}`)).body.user;
   assert.equal(q.bio, 'Back again');
   assert.equal(q.color, '#FF8C00');
+});
+
+// ─── Admin: roles, sessions, permissions, account status, audit (Phase 4) ─────
+
+const { Client: PgClient } = require('pg');
+async function sql(text, params) {
+  const c = new PgClient({ connectionString: DB_URL });
+  await c.connect();
+  try { return (await c.query(text, params)).rows; } finally { await c.end(); }
+}
+const PW = 'adminpass123';
+const staff = {}; // role -> { id, email, userToken, adminToken }
+
+async function makeAccount(label, role) {
+  const email = `${label}_${uniq()}@test.local`;
+  const r = await api('POST', '/api/auth/register', { body: { email, password: PW, displayName: `${label} ${uniq()}` } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  // Test fixture only: roles are granted directly in the throwaway database.
+  if (role) await sql('UPDATE users SET admin_role = $2 WHERE id = $1', [r.body.user.id, role]);
+  return { id: r.body.user.id, email, userToken: r.body.token };
+}
+async function adminLogin(acct, password = PW) {
+  return api('POST', '/api/admin/session', { body: { email: acct.email, password } });
+}
+const as = (role) => ({ token: staff[role].adminToken });
+
+test('admin: only accounts with a role and the right password get an admin session', async () => {
+  for (const role of ['super_admin', 'admin', 'moderator', 'support', 'analyst']) staff[role] = await makeAccount(role, role);
+  staff.player = await makeAccount('player', null);
+
+  const wrong = await adminLogin(staff.admin, 'wrong-password');
+  const notAdmin = await adminLogin(staff.player);
+  const unknown = await api('POST', '/api/admin/session', { body: { email: 'nobody@test.local', password: PW } });
+  for (const r of [wrong, notAdmin, unknown]) {
+    assert.equal(r.status, 401);
+    assert.equal(r.body.error, 'Incorrect email or password, or this account does not have admin access.', 'one generic message');
+  }
+  for (const role of ['super_admin', 'admin', 'moderator', 'support', 'analyst']) {
+    const r = await adminLogin(staff[role]);
+    assert.equal(r.status, 200, role + ' ' + JSON.stringify(r.body));
+    assert.equal(r.body.admin.role, role);
+    assert.ok(Date.parse(r.body.expiresAt) - Date.now() <= 30 * 60 * 1000 + 5000, 'short-lived (30 min)');
+    staff[role].adminToken = r.body.token;
+  }
+  const me = await api('GET', '/api/admin/session', as('analyst'));
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.body.admin.permissions, ['dashboard.read', 'analytics.read']);
+  const refreshed = await api('POST', '/api/admin/session/refresh', as('analyst'));
+  assert.equal(refreshed.status, 200);
+  assert.ok(refreshed.body.token);
+});
+
+test('admin: player tokens, forged tokens and admin tokens used as player tokens are rejected', async () => {
+  assert.equal((await api('GET', '/api/admin/stats', { token: staff.super_admin.userToken })).status, 401, 'a Super Admin player token is not an admin session');
+  const forgedWithUserKey = jwt.sign({ sub: staff.player.id, typ: 'admin', auth_time: Math.floor(Date.now() / 1000), sid: 'x' }, JWT_SECRET, { algorithm: 'HS256', expiresIn: 600, audience: 'strideclash-admin', issuer: 'strideclash' });
+  assert.equal((await api('GET', '/api/admin/stats', { token: forgedWithUserKey })).status, 401, 'signed with the user key');
+  const none = Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url') + '.' + Buffer.from(JSON.stringify({ sub: staff.super_admin.id, typ: 'admin' })).toString('base64url') + '.';
+  assert.equal((await api('GET', '/api/admin/stats', { token: none })).status, 401, 'alg=none');
+  assert.equal((await api('GET', '/api/auth/me', { token: staff.super_admin.adminToken })).status, 401, 'admin token is not a player token');
+  assert.equal((await api('GET', '/api/admin/stats', { token: 'garbage' })).status, 401);
+});
+
+test('admin: every role gets exactly its permissions (server-side)', async () => {
+  const matrix = [
+    ['GET', '/api/admin/stats', ['super_admin', 'admin', 'moderator', 'support', 'analyst']],
+    ['GET', '/api/admin/analytics', ['super_admin', 'admin', 'analyst']],
+    ['GET', '/api/admin/users', ['super_admin', 'admin', 'moderator', 'support']],
+    ['GET', '/api/admin/audit', ['super_admin', 'admin']],
+    ['GET', '/api/admin/health-detail', ['super_admin', 'admin']],
+    ['GET', '/api/admin/push-logs', ['super_admin', 'admin']],
+    ['GET', '/api/admin/heatmap', ['super_admin', 'admin']],
+  ];
+  for (const [method, url, allowed] of matrix) {
+    for (const role of ['super_admin', 'admin', 'moderator', 'support', 'analyst']) {
+      const r = await api(method, url, as(role));
+      const expected = allowed.includes(role) ? 200 : 403;
+      assert.equal(r.status, expected, `${role} ${method} ${url} -> ${r.status}`);
+    }
+  }
+  const reset = await api('POST', '/api/admin/reset-grid', { ...as('admin'), body: { confirm: 'RESET ALL ZONES', reason: 'try' } });
+  assert.equal(reset.status, 403, 'only Super Admin may wipe zones');
+  const del = await api('DELETE', `/api/admin/user/${staff.player.id}`, { ...as('admin'), body: { reason: 'try' } });
+  assert.equal(del.status, 403, 'only Super Admin may delete accounts');
+  const heat = await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action = 'location.heatmap_view' AND actor_id = $1`, [staff.admin.id]);
+  assert.equal(heat[0].n, 1, 'viewing raw GPS points is audited');
+  const denied = await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action = 'admin.permission_denied' AND actor_id = $1`, [staff.analyst.id]);
+  assert.ok(denied[0].n >= 1, 'denied attempts are audited');
+});
+
+test('admin: emails are only visible to roles allowed to see private data', async () => {
+  const bySupport = await api('GET', `/api/admin/users?q=${encodeURIComponent(staff.player.email)}`, as('support'));
+  assert.equal(bySupport.status, 200);
+  assert.equal(bySupport.body.items[0]?.email, staff.player.email, 'support can find by email');
+  const byMod = await api('GET', `/api/admin/users?limit=50`, as('moderator'));
+  assert.ok(byMod.body.items.length > 0);
+  assert.ok(byMod.body.items.every(u => u.email === undefined), 'moderator never receives emails');
+  const modSearch = await api('GET', `/api/admin/users?q=${encodeURIComponent(staff.player.email)}`, as('moderator'));
+  assert.equal(modSearch.body.items.length, 0, 'moderator cannot search by email');
+  const detail = await api('GET', `/api/admin/users/${staff.player.id}`, as('moderator'));
+  assert.equal(detail.body.user.email, undefined);
+  assert.equal(detail.body.user.password_hash, undefined, 'password hashes never leave the server');
+});
+
+test('admin: user list is paginated with stable cursors', async () => {
+  const seen = new Set();
+  let cursor = null, pages = 0;
+  do {
+    const r = await api('GET', `/api/admin/users?limit=3${cursor ? `&before=${encodeURIComponent(cursor)}` : ''}`, as('admin'));
+    assert.equal(r.status, 200);
+    for (const u of r.body.items) { assert.ok(!seen.has(u.id), 'no duplicates'); seen.add(u.id); }
+    cursor = r.body.nextCursor; pages++;
+  } while (cursor && pages < 50);
+  const total = (await sql('SELECT COUNT(*)::int n FROM users'))[0].n;
+  assert.equal(seen.size, total, 'every user exactly once');
+  assert.equal((await api('GET', '/api/admin/users?before=bad', as('admin'))).status, 400);
+  assert.equal((await api('GET', '/api/admin/users?role=god', as('admin'))).status, 400);
+  const admins = await api('GET', '/api/admin/users?role=any&limit=50', as('admin'));
+  assert.ok(admins.body.items.length >= 5 && admins.body.items.every(u => u.admin_role), 'role filter');
+});
+
+test('admin: role escalation attempts are refused', async () => {
+  for (const role of ['admin', 'moderator', 'support', 'analyst']) {
+    const self = await api('POST', `/api/admin/users/${staff[role].id}/role`, { ...as(role), body: { role: 'super_admin', reason: 'promote myself' } });
+    assert.equal(self.status, 403, `${role} self-promotion`);
+  }
+  // Role fields smuggled into profile edits are ignored.
+  await api('POST', '/api/admin/user/update', { ...as('support'), body: { userId: staff.support.id, displayName: 'Support Self', admin_role: 'super_admin', adminRole: 'super_admin', role: 'super_admin', reason: 'edit own name' } });
+  await api('POST', '/api/profile/update', { token: staff.support.userToken, body: { admin_role: 'super_admin', role: 'super_admin', status: 'active' } });
+  assert.equal((await sql('SELECT admin_role FROM users WHERE id = $1', [staff.support.id]))[0].admin_role, 'support', 'role unchanged');
+  // Lower ranks cannot act on equal or higher ranks.
+  const modOnAdmin = await api('POST', `/api/admin/users/${staff.admin.id}/status`, { ...as('moderator'), body: { status: 'suspended', reason: 'coup attempt' } });
+  assert.equal(modOnAdmin.status, 403);
+  assert.equal(modOnAdmin.body.code, 'RANK');
+  const adminOnSuper = await api('POST', `/api/admin/users/${staff.super_admin.id}/status`, { ...as('admin'), body: { status: 'banned', reason: 'coup attempt' } });
+  assert.equal(adminOnSuper.status, 403);
+  const supportEditsAdmin = await api('POST', '/api/admin/user/update', { ...as('support'), body: { userId: staff.admin.id, displayName: 'Hacked', reason: 'rename' } });
+  assert.equal(supportEditsAdmin.status, 403);
+  // Nobody changes their own status or role.
+  assert.equal((await api('POST', `/api/admin/users/${staff.super_admin.id}/role`, { ...as('super_admin'), body: { role: null, reason: 'step down' } })).body.code, 'SELF_ACTION');
+  assert.equal((await api('POST', `/api/admin/users/${staff.admin.id}/status`, { ...as('admin'), body: { status: 'banned', reason: 'self' } })).body.code, 'SELF_ACTION');
+  assert.equal((await sql('SELECT status FROM users WHERE id = $1', [staff.admin.id]))[0].status, 'active');
+});
+
+test('admin: Super Admin manages roles; removal takes effect immediately', async () => {
+  const target = await makeAccount('newmod', null);
+  assert.equal((await api('POST', `/api/admin/users/${target.id}/role`, { ...as('super_admin'), body: { role: 'moderator' } })).status, 400, 'reason required');
+  assert.equal((await api('POST', `/api/admin/users/${target.id}/role`, { ...as('super_admin'), body: { role: 'god', reason: 'xxxxx' } })).status, 400);
+  const grant = await api('POST', `/api/admin/users/${target.id}/role`, { ...as('super_admin'), body: { role: 'moderator', reason: 'Joined the moderation team' } });
+  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  const login = await adminLogin(target);
+  assert.equal(login.status, 200);
+  const tok = { token: login.body.token };
+  assert.equal((await api('GET', '/api/admin/users', tok)).status, 200);
+  const revoke = await api('POST', `/api/admin/users/${target.id}/role`, { ...as('super_admin'), body: { role: null, reason: 'Left the team' } });
+  assert.equal(revoke.status, 200);
+  const after = await api('GET', '/api/admin/users', tok);
+  assert.equal(after.status, 403, 'still-valid token loses access at once');
+  assert.equal(after.body.code, 'ADMIN_ACCESS_REVOKED');
+  const log = await sql(`SELECT action, actor_id, reason, details FROM admin_audit_log WHERE target_id = $1 AND action LIKE 'role.%' ORDER BY id`, [target.id]);
+  assert.deepEqual(log.map(l => l.action), ['role.grant', 'role.revoke']);
+  assert.ok(log.every(l => l.actor_id === staff.super_admin.id && l.reason));
+  assert.equal(log[0].details.after, 'moderator');
+});
+
+test('admin: suspension blocks the player everywhere; reactivation restores access', async () => {
+  const p = await makeAccount('suspendme', null);
+  assert.equal((await api('GET', '/api/auth/me', { token: p.userToken })).status, 200);
+  assert.equal((await api('POST', `/api/admin/users/${p.id}/status`, { ...as('moderator'), body: { status: 'suspended' } })).status, 400, 'reason required');
+  const sus = await api('POST', `/api/admin/users/${p.id}/status`, { ...as('moderator'), body: { status: 'suspended', reason: 'Spam posts' } });
+  assert.equal(sus.status, 200, JSON.stringify(sus.body));
+
+  const me = await api('GET', '/api/auth/me', { token: p.userToken });
+  assert.equal(me.status, 403);
+  assert.equal(me.body.code, 'ACCOUNT_SUSPENDED');
+  assert.equal((await api('POST', '/api/posts', { token: p.userToken, body: { content: 'still here?' } })).status, 403);
+  const login = await api('POST', '/api/auth/login', { body: { email: p.email, password: PW } });
+  assert.equal(login.status, 403);
+  assert.equal(login.body.code, 'ACCOUNT_SUSPENDED');
+  const s = ioClient(BASE, { transports: ['websocket'], auth: { token: p.userToken }, reconnection: false, timeout: 5000 });
+  const err = await new Promise(r => s.on('auth:error', r));
+  assert.equal(err.code, 'ACCOUNT_SUSPENDED', 'live play: spectator only');
+  s.close();
+
+  assert.equal((await api('POST', `/api/admin/users/${p.id}/status`, { ...as('moderator'), body: { status: 'suspended', reason: 'dup' } })).status, 409);
+  const back = await api('POST', `/api/admin/users/${p.id}/status`, { ...as('moderator'), body: { status: 'active', reason: 'Appeal accepted' } });
+  assert.equal(back.status, 200);
+  assert.equal((await api('GET', '/api/auth/me', { token: p.userToken })).status, 200, 'reactivated immediately (cache invalidated)');
+
+  const log = await sql(`SELECT action, actor_id, actor_role, reason, details FROM admin_audit_log WHERE target_id = $1 ORDER BY id`, [p.id]);
+  assert.deepEqual(log.map(l => l.action), ['user.suspend', 'user.reactivate']);
+  assert.ok(log.every(l => l.actor_id === staff.moderator.id && l.actor_role === 'moderator'));
+  assert.equal(log[0].reason, 'Spam posts');
+  assert.equal(log[0].details.before, 'active');
+});
+
+test('admin: a suspended admin loses admin access and cannot sign in', async () => {
+  const mod2 = await makeAccount('mod2', 'moderator');
+  const tok = { token: (await adminLogin(mod2)).body.token };
+  const r = await api('POST', `/api/admin/users/${mod2.id}/status`, { ...as('admin'), body: { status: 'suspended', reason: 'Investigating' } });
+  assert.equal(r.status, 200);
+  assert.equal((await api('GET', '/api/admin/stats', tok)).status, 403);
+  assert.equal((await adminLogin(mod2)).status, 401);
+  const blocked = await sql(`SELECT COUNT(*)::int n FROM admin_audit_log WHERE action = 'admin.login_blocked' AND actor_id = $1`, [mod2.id]);
+  assert.equal(blocked[0].n, 1);
+});
+
+test('admin: audit log is readable by allowed roles, filterable, paginated, and append-only', async () => {
+  const r = await api('GET', `/api/admin/audit?actor=${staff.moderator.id}&limit=1`, as('admin'));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.items.length, 1);
+  assert.ok(r.body.nextCursor);
+  const r2 = await api('GET', `/api/admin/audit?actor=${staff.moderator.id}&limit=1&before=${encodeURIComponent(r.body.nextCursor)}`, as('admin'));
+  assert.notEqual(r2.body.items[0].id, r.body.items[0].id);
+  const logins = await api('GET', '/api/admin/audit?action=admin.login&limit=50', as('super_admin'));
+  assert.ok(logins.body.items.some(i => i.action === 'admin.login' && i.actor_id === staff.analyst.id && i.ip));
+  let blocked = false;
+  try { await sql(`DELETE FROM admin_audit_log WHERE actor_id = $1`, [staff.moderator.id]); } catch (e) { blocked = /append-only/.test(e.message); }
+  assert.ok(blocked, 'database refuses to delete audit rows');
+});
+
+test('admin: announcement author is the signed-in admin, not the request body', async () => {
+  const r = await api('POST', '/api/admin/announcements', { ...as('admin'), body: { title: 'Maintenance', body: 'Tonight 2am', createdBy: staff.super_admin.id } });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.created_by, staff.admin.id);
+  assert.equal((await api('POST', '/api/admin/announcements', { ...as('moderator'), body: { title: 't', body: 'b' } })).status, 403);
+});
+
+test('admin: deleting an account needs Super Admin, a reason, and is audited', async () => {
+  const victim = await makeAccount('deleteme', null);
+  assert.equal((await api('DELETE', `/api/admin/user/${victim.id}`, as('super_admin'))).status, 400, 'reason required');
+  const r = await api('DELETE', `/api/admin/user/${victim.id}`, { ...as('super_admin'), body: { reason: 'Owner requested deletion' } });
+  assert.equal(r.status, 200);
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM users WHERE id = $1', [victim.id]))[0].n, 0);
+  const log = await sql(`SELECT actor_id, reason, details FROM admin_audit_log WHERE action = 'user.delete' AND target_id = $1`, [victim.id]);
+  assert.equal(log.length, 1);
+  assert.equal(log[0].actor_id, staff.super_admin.id);
+  assert.equal(log[0].details.email, victim.email, 'record survives the account');
+  const sa2 = await makeAccount('sa2', 'super_admin');
+  assert.equal((await api('DELETE', `/api/admin/user/${sa2.id}`, { ...as('super_admin'), body: { reason: 'nope' } })).status, 403, 'equal rank');
+});
+
+test('admin: wiping all zones needs a typed confirmation', async () => {
+  const r = await api('POST', '/api/admin/reset-grid', { ...as('super_admin'), body: { reason: 'test' } });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.code, 'CONFIRMATION_REQUIRED');
+  assert.ok((await sql('SELECT COUNT(*)::int n FROM territories'))[0].n > 0, 'nothing deleted');
+});
+
+test('admin: grant-super-admin script is dry-run by default and audited when applied', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const script = path.join(here, '..', 'scripts', 'grant-super-admin.js');
+  const target = await makeAccount('owner', null);
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, DATABASE_URL: DB_URL }, encoding: 'utf8' });
+  assert.notEqual(run('--email', target.email, '--confirm', 'other@test.local').status, 0, 'confirm must match');
+  const dry = run('--email', target.email, '--confirm', target.email);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /dry run/i);
+  assert.equal((await sql('SELECT admin_role FROM users WHERE id = $1', [target.id]))[0].admin_role, null, 'dry run wrote nothing');
+  const applied = run('--email', target.email, '--confirm', target.email, '--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal((await sql('SELECT admin_role FROM users WHERE id = $1', [target.id]))[0].admin_role, 'super_admin');
+  const log = await sql(`SELECT actor_role FROM admin_audit_log WHERE action = 'role.grant' AND target_id = $1`, [target.id]);
+  assert.equal(log.length, 1);
+  assert.equal(log[0].actor_role, 'system');
+  assert.notEqual(run('--email', target.email, '--confirm', target.email, '--apply').status, 0, 'refuses an existing Super Admin');
 });

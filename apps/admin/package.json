@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@kurkle/color": "^0.4.0",
+    "@strideclash/ui": "*",
     "chart.js": "^4.5.1",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.23.0",

@@ -1,100 +1,94 @@
-import React from 'react';
+import type { ReactNode } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
+import { LayoutDashboard, LineChart, Users as UsersIcon, Send, ShieldAlert, LogOut, ScrollText } from 'lucide-react';
+import { Badge, Notice } from '@strideclash/ui';
 import { AdminAuthProvider, useAdminAuth } from './context/AdminAuthContext';
 import AuthModal from './components/AuthModal';
-import { LayoutDashboard, LineChart, Users, Send, ShieldAlert, LogOut } from 'lucide-react';
-
-// Placeholder Pages
 import Dashboard from './pages/Dashboard';
 import Analytics from './pages/Analytics';
-import UserInspector from './pages/UserInspector';
+import Users from './pages/Users';
+import AuditLog from './pages/AuditLog';
 import PushBroadcaster from './pages/PushBroadcaster';
 
+/**
+ * Navigation is filtered by the signed-in admin's permissions for clarity only.
+ * Every API call is authorised again on the server against the role stored in
+ * the database, so hiding a link is never the security boundary.
+ */
+const NAV = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, permission: 'dashboard.read', end: true },
+  { to: '/analytics', label: 'Analytics', icon: LineChart, permission: 'analytics.read' },
+  { to: '/users', label: 'Users', icon: UsersIcon, permission: 'users.read' },
+  { to: '/push', label: 'Push & announcements', icon: Send, permission: ['push.send', 'announcements.manage'] },
+  { to: '/audit', label: 'Audit log', icon: ScrollText, permission: 'audit.read' },
+];
+
+function allowed(can: (p: string) => boolean, permission: string | string[]) {
+  return Array.isArray(permission) ? permission.some(can) : can(permission);
+}
+
 const Sidebar = () => {
-  const { logout } = useAdminAuth();
-  
+  const { logout, admin, can, session } = useAdminAuth();
   return (
     <div className="sidebar">
-      <div style={{ padding: '24px', display: 'flex', alignItems: 'center', gap: '12px', borderBottom: '1px solid var(--border)' }}>
-        <ShieldAlert color="var(--accent-blue)" />
-        <h2 style={{ fontSize: '18px', margin: 0, letterSpacing: '1px' }}>StrideClash <span style={{ color: 'var(--accent-blue)' }}>Ops</span></h2>
+      <div className="sidebar__brand">
+        <ShieldAlert color="var(--sc-secondary)" aria-hidden="true" />
+        <span>
+          StrideClash <span className="sidebar__accent">Admin</span>
+        </span>
       </div>
-      
-      <nav style={{ padding: '24px 12px', flex: 1, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-        <NavLink 
-          to="/" 
-          style={({isActive}) => ({
-            display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 16px', borderRadius: '8px',
-            color: isActive ? 'var(--accent-blue)' : 'var(--text-secondary)',
-            background: isActive ? 'rgba(0, 191, 255, 0.1)' : 'transparent',
-            textDecoration: 'none', fontWeight: 600
-          })}
-        >
-          <LayoutDashboard size={20} /> Dashboard
-        </NavLink>
-        <NavLink 
-          to="/analytics" 
-          style={({isActive}) => ({
-            display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 16px', borderRadius: '8px',
-            color: isActive ? 'var(--accent-blue)' : 'var(--text-secondary)',
-            background: isActive ? 'rgba(0, 191, 255, 0.1)' : 'transparent',
-            textDecoration: 'none', fontWeight: 600
-          })}
-        >
-          <LineChart size={20} /> Analytics
-        </NavLink>
-        <NavLink 
-          to="/users" 
-          style={({isActive}) => ({
-            display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 16px', borderRadius: '8px',
-            color: isActive ? 'var(--accent-blue)' : 'var(--text-secondary)',
-            background: isActive ? 'rgba(0, 191, 255, 0.1)' : 'transparent',
-            textDecoration: 'none', fontWeight: 600
-          })}
-        >
-          <Users size={20} /> User Inspector
-        </NavLink>
-        <NavLink 
-          to="/push" 
-          style={({isActive}) => ({
-            display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 16px', borderRadius: '8px',
-            color: isActive ? 'var(--accent-blue)' : 'var(--text-secondary)',
-            background: isActive ? 'rgba(0, 191, 255, 0.1)' : 'transparent',
-            textDecoration: 'none', fontWeight: 600
-          })}
-        >
-          <Send size={20} /> Push Broadcaster
-        </NavLink>
+      <nav className="sidebar__nav" aria-label="Admin">
+        {NAV.filter((n) => allowed(can, n.permission)).map(({ to, label, icon: Icon, end }) => (
+          <NavLink key={to} to={to} end={end} className="sidebar__link">
+            <Icon size={18} aria-hidden="true" /> {label}
+          </NavLink>
+        ))}
       </nav>
-      
-      <div style={{ padding: '24px' }}>
-        <button className="btn btn-secondary" style={{ width: '100%', justifyContent: 'flex-start' }} onClick={logout}>
-          <LogOut size={16} /> Lock Panel
+      <div className="sidebar__me">
+        <div className="sidebar__name">{admin?.displayName}</div>
+        <Badge tone="info">{admin?.roleLabel}</Badge>
+        {session && (
+          <div className="muted small" style={{ marginTop: 6 }}>
+            Session renews automatically until you sign out or close this tab.
+          </div>
+        )}
+        <button className="btn btn-secondary sidebar__logout" onClick={logout}>
+          <LogOut size={16} aria-hidden="true" /> Sign out
         </button>
       </div>
     </div>
   );
 };
 
+function Guard({ permission, children }: { permission: string | string[]; children: ReactNode }) {
+  const { can } = useAdminAuth();
+  if (!allowed(can, permission)) {
+    return (
+      <Notice tone="warning" title="Not available for your role">
+        Ask a Super Admin if you need access to this page.
+      </Notice>
+    );
+  }
+  return <>{children}</>;
+}
+
 const AdminLayout = () => {
   const { token } = useAdminAuth();
-
-  if (!token) {
-    return <AuthModal />;
-  }
+  if (!token) return <AuthModal />;
 
   return (
     <div className="app-layout">
       <Sidebar />
-      <div className="main-content">
+      <main className="main-content">
         <Routes>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/analytics" element={<Analytics />} />
-          <Route path="/users" element={<UserInspector />} />
-          <Route path="/push" element={<PushBroadcaster />} />
+          <Route path="/" element={<Guard permission="dashboard.read"><Dashboard /></Guard>} />
+          <Route path="/analytics" element={<Guard permission="analytics.read"><Analytics /></Guard>} />
+          <Route path="/users" element={<Guard permission="users.read"><Users /></Guard>} />
+          <Route path="/push" element={<Guard permission={['push.send', 'announcements.manage']}><PushBroadcaster /></Guard>} />
+          <Route path="/audit" element={<Guard permission="audit.read"><AuditLog /></Guard>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
-      </div>
+      </main>
     </div>
   );
 };

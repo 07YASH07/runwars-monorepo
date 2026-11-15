@@ -13,7 +13,8 @@ import { Expo } from 'expo-server-sdk';
 import {
   requireAuth,
   optionalAuth,
-  requireAdmin,
+  setAccountStatusLookup,
+  accountBlockedMessage,
   signUserToken,
   socketUserId,
   verifyFirebaseIdToken,
@@ -23,6 +24,10 @@ import {
 import { localStore, LocalUser } from './localStore';
 import { registerPublicStatsRoute } from './routes/publicStats';
 import { registerMeRoutes } from './routes/me';
+import { createAccountStatusCache } from './admin/accountStatus';
+import { createAdminGuard, writeAudit } from './admin/adminAuth';
+import { registerAdminRoutes } from './admin/adminRoutes';
+import { outranks } from './admin/permissions';
 import {
   LivePlayerState,
   Territory,
@@ -701,7 +706,14 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply): 
 io.on('connection', async (socket: Socket) => {
   // Identity comes ONLY from the verified handshake token. Unauthenticated
   // sockets may watch live state but cannot write anything.
-  const authedUserId = socketUserId(socket.handshake.auth);
+  let authedUserId = socketUserId(socket.handshake.auth);
+  if (authedUserId) {
+    const status = await accountStatus.get(authedUserId).catch(() => null);
+    if (status && status !== 'active') {
+      socket.emit('auth:error', { event: 'connect', error: accountBlockedMessage(status), code: 'ACCOUNT_' + status.toUpperCase() });
+      authedUserId = null;
+    }
+  }
   console.log(`[Socket.io] Client connected: ${socket.id} (${authedUserId ? 'authenticated' : 'spectator'})`);
 
   const requireSocketUser = (event: string, payload: any): boolean => {
@@ -874,9 +886,29 @@ registerPublicStatsRoute(app, { pool, isDbConnected: () => isDbConnected });
 // Player portal: the signed-in user's own history, zones and rank.
 registerMeRoutes(app, { pool, requireAuth, runSummaryRow });
 
-// --- Admin Monitoring Middleware ---
-// Refuses the public default key from source control (see auth.ts).
-const adminAuthMiddleware = requireAdmin;
+// --- Admin access (Phase 4) ---
+// Individual admin accounts with roles; see src/admin/. Each route below names
+// the permission it needs, checked against the role stored in the database.
+const accountStatus = createAccountStatusCache(pool, () => isDbConnected);
+setAccountStatusLookup(accountStatus.get);
+const adminGuard = createAdminGuard(pool);
+const can = adminGuard.requirePermission;
+
+/** Disconnects a suspended, banned or deleted account from live play. */
+function disconnectAccount(userId: string) {
+  const sid = userToSocket.get(userId);
+  if (sid) io.sockets.sockets.get(sid)?.disconnect(true);
+  userToSocket.delete(userId);
+  if (livePlayers.delete(userId)) io.emit('livePlayersUpdate', Array.from(livePlayers.values()));
+}
+
+registerAdminRoutes(app, {
+  pool,
+  guard: adminGuard,
+  statusCache: accountStatus,
+  rateLimited: (key, max, windowMs) => authRateLimited(key, max, windowMs),
+  onAccountBlocked: disconnectAccount,
+});
 
 // --- Phase 2: Social REST Routes ---
 
@@ -1553,16 +1585,20 @@ app.get('/api/announcements', async (req, res) => {
 });
 
 // Create announcement (admin only)
-app.post('/api/admin/announcements', adminAuthMiddleware, async (req, res) => {
-  const { title, body, createdBy } = req.body;
+app.post('/api/admin/announcements', can('announcements.manage'), async (req, res) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
   if (!title || !body) {
     return res.status(400).json({ error: 'Missing title or body' });
   }
+  if (title.length > 200 || body.length > 5000) return res.status(400).json({ error: 'Title or body is too long.' });
   try {
+    // The author is the signed-in admin, never a value from the request.
     const result = await pool.query(
       'INSERT INTO announcements (title, body, created_by) VALUES ($1, $2, $3) RETURNING *',
-      [title, body, createdBy || 'admin']
+      [title, body, req.admin!.id]
     );
+    await writeAudit(pool, req, { action: 'announcement.create', targetType: 'announcement', targetId: String(result.rows[0].id), details: { title } });
     res.status(201).json(result.rows[0]);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1974,7 +2010,7 @@ app.get('/api/users/search', async (req, res) => {
 
 // --- Admin Monitoring Panel Endpoints ---
 
-app.get('/api/admin/stats', adminAuthMiddleware, async (req, res) => {
+app.get('/api/admin/stats', can('dashboard.read'), async (req, res) => {
   try {
     const usersRes = await pool.query('SELECT COUNT(*)::int AS count FROM users');
     const runsRes = await pool.query('SELECT COUNT(*)::int AS count FROM runs');
@@ -1993,10 +2029,26 @@ app.get('/api/admin/stats', adminAuthMiddleware, async (req, res) => {
   }
 });
 
-app.delete('/api/admin/territory/:id', adminAuthMiddleware, async (req, res) => {
+app.delete('/api/admin/territory/:id', can('territories.manage'), async (req, res) => {
   try {
     const { id } = req.params;
-    await pool.query('DELETE FROM territories WHERE id = $1', [id]);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : null;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const del = await client.query('DELETE FROM territories WHERE id = $1 RETURNING id, owner_id, area_square_meters', [id]);
+      if (!del.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Zone not found.' });
+      }
+      await writeAudit(client, req, { action: 'territory.delete', targetType: 'territory', targetId: id, reason, details: del.rows[0] });
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
     territoriesCache.delete(id);
     io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
     res.json({ success: true });
@@ -2005,9 +2057,24 @@ app.delete('/api/admin/territory/:id', adminAuthMiddleware, async (req, res) => 
   }
 });
 
-app.post('/api/admin/reset-grid', adminAuthMiddleware, async (req, res) => {
+app.post('/api/admin/reset-grid', can('territories.reset'), async (req, res) => {
   try {
-    await pool.query('DELETE FROM territories');
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (req.body?.confirm !== 'RESET ALL ZONES' || reason.length < 3) {
+      return res.status(400).json({ error: 'Type RESET ALL ZONES to confirm and give a reason.', code: 'CONFIRMATION_REQUIRED' });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const del = await client.query('DELETE FROM territories');
+      await writeAudit(client, req, { action: 'territory.reset_all', targetType: 'territory', targetId: '*', reason, details: { deleted: del.rowCount } });
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
     territoriesCache.clear();
     io.emit('territoriesUpdate', []);
     res.json({ success: true });
@@ -2016,7 +2083,7 @@ app.post('/api/admin/reset-grid', adminAuthMiddleware, async (req, res) => {
   }
 });
 
-app.post('/api/admin/broadcast-push', adminAuthMiddleware, async (req, res) => {
+app.post('/api/admin/broadcast-push', can('push.send'), async (req, res) => {
   try {
     const { title, body } = req.body;
     if (!title || !body) {
@@ -2030,13 +2097,14 @@ app.post('/api/admin/broadcast-push', adminAuthMiddleware, async (req, res) => {
     // Record in push log
     pushLog.unshift({ title, body, sentCount, timestamp: new Date().toISOString() });
     if (pushLog.length > 50) pushLog.pop(); // keep max 50 entries
+    await writeAudit(pool, req, { action: 'push.broadcast', targetType: 'push', targetId: '*', details: { title, body, sentCount } });
     res.json({ success: true, sentCount });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/admin/push-single', adminAuthMiddleware, async (req, res) => {
+app.post('/api/admin/push-single', can('push.send'), async (req, res) => {
   try {
     const { token, title, body } = req.body;
     if (!token || !title || !body) {
@@ -2045,6 +2113,9 @@ app.post('/api/admin/push-single', adminAuthMiddleware, async (req, res) => {
     await sendPushNotification(token, title, body);
     pushLog.unshift({ title, body, sentCount: 1, timestamp: new Date().toISOString() });
     if (pushLog.length > 50) pushLog.pop();
+    // Store only a fingerprint of the device token, never the token itself.
+    const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
+    await writeAudit(pool, req, { action: 'push.single', targetType: 'push_token', targetId: tokenHash, details: { title, body } });
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2052,12 +2123,12 @@ app.post('/api/admin/push-single', adminAuthMiddleware, async (req, res) => {
 });
 
 // Phase 4: Push log history
-app.get('/api/admin/push-logs', adminAuthMiddleware, (req, res) => {
+app.get('/api/admin/push-logs', can('push.send'), (req, res) => {
   res.json(pushLog);
 });
 
 // Phase 4: Detailed health endpoint
-app.get('/api/admin/health-detail', adminAuthMiddleware, async (req, res) => {
+app.get('/api/admin/health-detail', can('system.health'), async (req, res) => {
   const mem = process.memoryUsage();
   const uptimeSec = Math.floor(process.uptime());
 
@@ -2085,83 +2156,55 @@ app.get('/api/admin/health-detail', adminAuthMiddleware, async (req, res) => {
   });
 });
 
-app.get('/api/admin/users', adminAuthMiddleware, async (req, res) => {
-  try {
-    const result = await pool.query(`
-      SELECT
-        u.id, u.email, u.display_name, u.character_type, u.color, u.bio, u.avatar_url,
-        COALESCE(SUM(t.area_square_meters), 0)::float AS total_territory,
-        COUNT(DISTINCT r.id)::int AS total_runs,
-        COALESCE(SUM(r.distance_meters), 0)::float AS total_distance
-      FROM users u
-      LEFT JOIN territories t ON t.owner_id = u.id
-      LEFT JOIN runs r ON r.user_id = u.id
-      GROUP BY u.id
-      ORDER BY u.created_at DESC
-    `);
-    const rows = result.rows.map(row => ({
-      ...row,
-      push_token: pushTokens.get(row.id) || null
-    }));
-    res.json(rows);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
-app.post('/api/admin/user/update', adminAuthMiddleware, async (req, res) => {
+
+app.delete('/api/admin/user/:id', can('users.delete'), async (req, res) => {
+  const { id } = req.params;
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length < 3 || reason.length > 500) return res.status(400).json({ error: 'A reason of 3–500 characters is required.' });
+  if (id === req.admin!.id) return res.status(403).json({ error: 'You cannot delete your own account here.', code: 'SELF_ACTION' });
+  const client = await pool.connect();
   try {
-    const { userId, displayName, characterType, color, bio } = req.body;
-    if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
+    await client.query('BEGIN');
+    const r = await client.query('SELECT id, email, display_name, admin_role FROM users WHERE id = $1 FOR UPDATE', [id]);
+    const target = r.rows[0];
+    if (!target) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found.' });
     }
-    await pool.query(
-      `UPDATE users SET
-         display_name = COALESCE($2, display_name),
-         character_type = COALESCE($3, character_type),
-         color = COALESCE($4, color),
-         bio = COALESCE($5, bio)
-       WHERE id = $1`,
-      [userId, displayName || null, characterType || null, color || null, bio || null]
-    );
-    res.json({ success: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.delete('/api/admin/user/:id', adminAuthMiddleware, async (req, res) => {
-  try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM users WHERE id = $1', [id]);
-    livePlayers.delete(id);
-    for (const [tId, t] of territoriesCache.entries()) {
-      if (t.userId === id) {
-        territoriesCache.delete(tId);
-      }
+    if (!outranks(req.admin!.role, target.admin_role)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'You cannot delete an account with an equal or higher role.', code: 'RANK' });
     }
-    io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
-    io.emit('livePlayersUpdate', Array.from(livePlayers.values()));
-    res.json({ success: true });
+    await client.query('DELETE FROM users WHERE id = $1', [id]);
+    await writeAudit(client, req, {
+      action: 'user.delete',
+      targetType: 'user',
+      targetId: id,
+      reason,
+      details: { displayName: target.display_name, email: target.email, adminRole: target.admin_role },
+    });
+    await client.query('COMMIT');
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('[Admin] delete user failed:', err.message);
+    return res.status(500).json({ error: 'Could not delete the account.' });
+  } finally {
+    client.release();
   }
+  disconnectAccount(id);
+  accountStatus.invalidate(id);
+  for (const [tId, t] of territoriesCache.entries()) {
+    if (t.userId === id) territoriesCache.delete(tId);
+  }
+  io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
+  res.json({ success: true });
 });
 
-app.delete('/api/admin/territory/:id', adminAuthMiddleware, async (req, res) => {
-  try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM territories WHERE id = $1', [id]);
-    territoriesCache.delete(id);
-    io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
-    res.json({ success: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
-app.get('/api/admin/heatmap', adminAuthMiddleware, async (req, res) => {
+app.get('/api/admin/heatmap', can('location.read'), async (req, res) => {
   try {
+    await writeAudit(pool, req, { action: 'location.heatmap_view', targetType: 'runs', targetId: '*' });
     const result = await pool.query('SELECT route_points FROM runs');
     const points: { latitude: number; longitude: number }[] = [];
     result.rows.forEach(row => {
@@ -2182,7 +2225,7 @@ app.get('/api/admin/heatmap', adminAuthMiddleware, async (req, res) => {
   }
 });
 
-app.get('/api/admin/analytics', adminAuthMiddleware, async (req, res) => {
+app.get('/api/admin/analytics', can('analytics.read'), async (req, res) => {
   try {
     // Last 7 days — daily active users (distinct users who had a run)
     const dauResult = await pool.query(`
@@ -2369,6 +2412,9 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const isValid = await bcrypt.compare(String(password), user.password_hash);
     if (!isValid) return res.status(401).json({ error: 'Incorrect email or password.' });
+    if (user.status && user.status !== 'active') {
+      return res.status(403).json({ error: accountBlockedMessage(user.status), code: 'ACCOUNT_' + String(user.status).toUpperCase() });
+    }
 
     localStore.upsertUser(user.id, {
       email: user.email, display_name: user.display_name, character_type: user.character_type,
@@ -2418,6 +2464,9 @@ app.post('/api/auth/google', async (req, res) => {
       }
       localStore.upsertUser(user.id, user);
       console.log(`✅ [Auth] Google user created [ID: ${user.id}]`);
+    }
+    if (user.status && user.status !== 'active') {
+      return res.status(403).json({ error: accountBlockedMessage(user.status), code: 'ACCOUNT_' + String(user.status).toUpperCase() });
     }
     res.json({ user: publicUser(user), token: signUserToken(user.id) });
   } catch (err: any) {

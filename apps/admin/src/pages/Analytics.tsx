@@ -36,7 +36,7 @@ export default function Analytics() {
     const fetchAnalytics = async () => {
       try {
         const res = await fetch(`${baseUrl}/api/admin/analytics`, {
-          headers: { 'x-admin-token': token! }
+          headers: { Authorization: `Bearer ${token}` }
         });
         if (res.ok) {
           const data = await res.json();

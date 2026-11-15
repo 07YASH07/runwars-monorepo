@@ -32,7 +32,8 @@ export default function Dashboard() {
     fetchHealth();
 
     // Connect Socket
-    const newSocket = io(baseUrl, { auth: { token } });
+    // Spectator connection: the admin token is never sent over the game socket.
+    const newSocket = io(baseUrl);
     
     newSocket.on('connect', () => {
       setLogs(l => [...l, `[System] Socket connected: ${newSocket.id}`].slice(-100));

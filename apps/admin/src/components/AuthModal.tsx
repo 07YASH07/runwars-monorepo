@@ -1,67 +1,74 @@
-import React, { useState } from 'react';
-import { useAdminAuth } from '../context/AdminAuthContext';
+import { useState } from 'react';
+import type { FormEvent } from 'react';
 import { ShieldAlert } from 'lucide-react';
+import { Button, Notice } from '@strideclash/ui';
+import { useAdminAuth } from '../context/AdminAuthContext';
 
+/** Admin sign-in with the admin's own StrideClash account. */
 export default function AuthModal() {
   const { login } = useAdminAuth();
-  const [secret, setSecret] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!secret.trim()) return;
-
-    // Simple ping to backend to verify the token
+    setError('');
+    if (!email.trim() || !password) return setError('Enter your email and password.');
+    setBusy(true);
     try {
-      // In production, the backend might be on the same host, but in dev it might be localhost:3000
-      const baseUrl = import.meta.env.VITE_BACKEND_URL || window.location.origin;
-      const res = await fetch(`${baseUrl}/api/admin/health-detail`, {
-        headers: { 'x-admin-token': secret }
-      });
-      
-      if (res.ok) {
-        login(secret);
-      } else {
-        setError('Invalid Admin Secret Key');
-      }
+      await login(email.trim(), password);
     } catch (err) {
-      setError('Network error. Is the backend running?');
+      setError(err instanceof Error ? err.message : 'Sign-in failed.');
+      setPassword('');
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="app-layout" style={{ justifyContent: 'center', alignItems: 'center' }}>
-      <div className="glass-panel" style={{ padding: '40px', maxWidth: '400px', width: '100%', textAlign: 'center' }}>
-        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '24px' }}>
-          <div style={{ width: 64, height: 64, borderRadius: 32, background: 'rgba(0, 191, 255, 0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#00BFFF' }}>
-            <ShieldAlert size={32} />
-          </div>
+    <div className="admin-login">
+      <form className="sc-card admin-login__card" onSubmit={handleSubmit} noValidate>
+        <div className="admin-login__brand">
+          <ShieldAlert color="var(--sc-secondary)" aria-hidden="true" />
+          <h1>
+            StrideClash <span>Admin</span>
+          </h1>
         </div>
-        
-        <h2 style={{ marginBottom: '8px' }}>Admin Access Verification</h2>
-        <p style={{ color: 'var(--text-secondary)', marginBottom: '24px', fontSize: '14px' }}>
-          Enter your StrideClash administration secret key to proceed.
-        </p>
-
-        <form onSubmit={handleSubmit}>
-          <div className="input-group">
-            <input 
-              type="password" 
-              className="input-field" 
-              placeholder="Enter Secret Key..." 
-              value={secret}
-              onChange={(e) => { setSecret(e.target.value); setError(''); }}
-              style={{ textAlign: 'center' }}
-            />
+        <p className="muted">Sign in with your own StrideClash account. Only accounts with an admin role can enter.</p>
+        {error && (
+          <div style={{ marginBottom: 16 }}>
+            <Notice tone="error">{error}</Notice>
           </div>
-          
-          {error && <div style={{ color: '#FF3B30', fontSize: '12px', marginBottom: '16px' }}>{error}</div>}
-          
-          <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
-            Verify Access
-          </button>
-        </form>
-      </div>
+        )}
+        <div className="sc-field">
+          <label className="sc-label" htmlFor="admin-email">
+            Email
+          </label>
+          <input id="admin-email" className="sc-input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </div>
+        <div className="sc-field">
+          <label className="sc-label" htmlFor="admin-password">
+            Password
+          </label>
+          <input
+            id="admin-password"
+            className="sc-input"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </div>
+        <Button type="submit" size="lg" disabled={busy} style={{ width: '100%' }}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </Button>
+        <p className="muted small" style={{ marginTop: 14 }}>
+          Sessions last 30 minutes and renew while this tab is open, for up to 8 hours. Every action is recorded in the
+          audit log.
+        </p>
+      </form>
     </div>
   );
 }

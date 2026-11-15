@@ -5,7 +5,7 @@ import { Rocket, Megaphone } from 'lucide-react';
 const baseUrl = import.meta.env.VITE_BACKEND_URL || window.location.origin;
 
 export default function PushBroadcaster() {
-  const { token } = useAdminAuth();
+  const { token, can } = useAdminAuth();
   
   const [pushTitle, setPushTitle] = useState('');
   const [pushBody, setPushBody] = useState('');
@@ -18,7 +18,7 @@ export default function PushBroadcaster() {
     try {
       const res = await fetch(`${baseUrl}/api/admin/broadcast-push`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-admin-token': token! },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ title: pushTitle, body: pushBody })
       });
       if (res.ok) {
@@ -37,7 +37,7 @@ export default function PushBroadcaster() {
     try {
       const res = await fetch(`${baseUrl}/api/admin/announcements`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-admin-token': token! },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ title: annTitle, body: annBody })
       });
       if (res.ok) {
@@ -63,6 +63,7 @@ export default function PushBroadcaster() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '24px' }}>
         
         {/* Push Notification Card */}
+        {can('push.send') && (
         <div className="glass-panel" style={{ padding: '32px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
             <div style={{ padding: '10px', background: 'rgba(0, 191, 255, 0.1)', borderRadius: '8px', color: 'var(--accent-blue)' }}>
@@ -87,8 +88,10 @@ export default function PushBroadcaster() {
             Broadcast to All Users
           </button>
         </div>
+        )}
 
         {/* Announcement Card */}
+        {can('announcements.manage') && (
         <div className="glass-panel" style={{ padding: '32px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
             <div style={{ padding: '10px', background: 'rgba(50, 205, 50, 0.1)', borderRadius: '8px', color: 'var(--accent-green)' }}>
@@ -113,6 +116,7 @@ export default function PushBroadcaster() {
             Publish to Social Feed
           </button>
         </div>
+        )}
 
       </div>
     </div>

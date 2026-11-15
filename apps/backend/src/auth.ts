@@ -20,7 +20,6 @@ import * as admin from 'firebase-admin';
 // ─── Secrets ──────────────────────────────────────────────────────────────────
 
 const PUBLIC_DEFAULT_JWT_SECRETS = new Set(['super_secret_runwars_key_123', 'changeme', 'secret']);
-const PUBLIC_DEFAULT_ADMIN_KEYS = new Set(['default_admin_secret_key_change_me', 'changeme', 'admin']);
 
 function resolveJwtSecret(): { secret: string; source: string } {
   const env = process.env.JWT_SECRET?.trim();
@@ -40,6 +39,14 @@ function resolveJwtSecret(): { secret: string; source: string } {
 
 const { secret: JWT_SECRET, source: JWT_SECRET_SOURCE } = resolveJwtSecret();
 console.log(`[Auth] JWT secret source: ${JWT_SECRET_SOURCE}`);
+
+/**
+ * Derives an independent signing key for another token type (e.g. admin
+ * sessions) so those tokens can never be verified as user tokens or vice versa.
+ */
+export function deriveSigningKey(label: string): string {
+  return crypto.createHmac('sha256', JWT_SECRET).update(label).digest('hex');
+}
 
 export const TOKEN_TTL = '30d';
 
@@ -63,7 +70,7 @@ export function verifyUserToken(token: string | undefined | null): TokenCheck {
   }
 }
 
-function bearer(req: express.Request): string | undefined {
+export function bearer(req: express.Request): string | undefined {
   const h = req.headers.authorization;
   if (!h) return undefined;
   const m = /^Bearer\s+(.+)$/i.exec(h.trim());
@@ -93,7 +100,32 @@ export function requireAuth(req: express.Request, res: express.Response, next: e
     return res.status(403).json({ error: 'You can only act as yourself.', code: 'IDENTITY_MISMATCH' });
   }
   req.userId = check.userId;
-  next();
+  if (!accountStatusLookup) return next();
+  // Suspended or banned accounts keep a valid token but may not act.
+  accountStatusLookup(check.userId).then(
+    (status) => {
+      if (status && status !== 'active') {
+        return res.status(403).json({ error: accountBlockedMessage(status), code: 'ACCOUNT_' + status.toUpperCase() });
+      }
+      next();
+    },
+    () => next() // status is a moderation control; never lock everyone out on a lookup error
+  );
+}
+
+// ─── Account status ───────────────────────────────────────────────────────────
+
+/** Returns 'active' | 'suspended' | 'banned', or null when unknown. Set by the server at startup. */
+let accountStatusLookup: ((userId: string) => Promise<string | null>) | null = null;
+
+export function setAccountStatusLookup(fn: (userId: string) => Promise<string | null>) {
+  accountStatusLookup = fn;
+}
+
+export function accountBlockedMessage(status: string): string {
+  return status === 'banned'
+    ? 'This account has been banned. Contact support if you think this is a mistake.'
+    : 'This account is suspended. Contact support if you think this is a mistake.';
 }
 
 /** Sets req.userId when a valid token is present; never rejects. */
@@ -103,21 +135,8 @@ export function optionalAuth(req: express.Request, _res: express.Response, next:
   next();
 }
 
-// ─── Admin ────────────────────────────────────────────────────────────────────
-
-export function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const configured = process.env.ADMIN_SECRET_KEY?.trim();
-  if (!configured || configured.length < 16 || PUBLIC_DEFAULT_ADMIN_KEYS.has(configured)) {
-    return res.status(503).json({ error: 'Admin API disabled: ADMIN_SECRET_KEY is not securely configured.', code: 'ADMIN_NOT_CONFIGURED' });
-  }
-  const given = String(req.headers['x-admin-token'] || '');
-  const a = Buffer.from(given);
-  const b = Buffer.from(configured);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  next();
-}
+// Admin access lives in ./admin/adminAuth.ts: individual accounts with roles and
+// short-lived admin sessions. The old shared ADMIN_SECRET_KEY header was removed.
 
 // ─── Firebase Admin ───────────────────────────────────────────────────────────
 
