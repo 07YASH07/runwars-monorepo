@@ -388,3 +388,36 @@ test('google exchange rejects an invalid Firebase ID token', async () => {
   const r = await api('POST', '/api/auth/google', { body: { idToken: 'not-a-real-token' } });
   assert.equal(r.status, 401);
 });
+
+test('public stats: real database counts, cached, no auth needed', async () => {
+  const { Client } = require('pg');
+  const db = new Client({ connectionString: DB_URL });
+  await db.connect();
+  let expected;
+  try {
+    const { rows } = await db.query(`SELECT
+      (SELECT COUNT(*) FROM users)::int AS players,
+      (SELECT COUNT(*) FROM runs)::int AS runs,
+      (SELECT COUNT(*) FROM territories)::int AS territories,
+      (SELECT COUNT(*) FROM posts)::int AS posts`);
+    expected = rows[0];
+  } finally {
+    await db.end();
+  }
+  const res = await fetch(BASE + '/api/public/stats');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('cache-control') || '', /max-age=60/);
+  const s = await res.json();
+  assert.equal(s.players, expected.players);
+  assert.equal(s.runs, expected.runs);
+  assert.equal(s.territories, expected.territories);
+  assert.equal(s.posts, expected.posts);
+  assert.ok(s.players >= 2 && s.runs >= 1 && s.territories >= 1, 'counts reflect data created by earlier tests');
+  assert.ok(s.distanceMeters > 0 && s.territoryAreaSqm > 0);
+  assert.ok(!Number.isNaN(Date.parse(s.generatedAt)));
+  // Only aggregate numbers are exposed — no user records.
+  assert.deepEqual(Object.keys(s).sort(), ['distanceMeters', 'generatedAt', 'players', 'posts', 'runs', 'territories', 'territoryAreaSqm']);
+  // A second request within the cache window returns the same snapshot.
+  const again = await api('GET', '/api/public/stats');
+  assert.equal(again.body.generatedAt, s.generatedAt);
+});

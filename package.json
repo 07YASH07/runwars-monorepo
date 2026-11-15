@@ -6,7 +6,9 @@
   "workspaces": [
     "apps/mobile",
     "apps/admin",
+    "apps/web",
     "packages/shared",
+    "packages/ui",
     "apps/backend"
   ],
   "scripts": {
@@ -14,6 +16,8 @@
     "backend": "npm run dev --workspace=@runwars/backend",
     "dev": "concurrently \"npm run backend\" \"npm run mobile\"",
     "website": "node serve-website.js",
+    "web": "npm run dev --workspace=@strideclash/web",
+    "build:web": "npm run build --workspace=@strideclash/web",
     "build:shared": "npm run build --workspace=packages/shared",
     "build:backend": "node scripts/install-backend-deps.js && npm run build:shared && npm run build --workspace=@runwars/backend",
     "start:backend": "npm run start --workspace=@runwars/backend",

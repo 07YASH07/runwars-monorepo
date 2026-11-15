@@ -21,6 +21,7 @@ import {
   firebaseCustomTokensEnabled,
 } from './auth';
 import { localStore, LocalUser } from './localStore';
+import { registerPublicStatsRoute } from './routes/publicStats';
 import {
   LivePlayerState,
   Territory,
@@ -865,6 +866,9 @@ app.get('/health', async (req, res) => {
     checkedAt: new Date(dbLastCheckedAt).toISOString(),
   });
 });
+
+// Public website: cached, read-only headline statistics.
+registerPublicStatsRoute(app, { pool, isDbConnected: () => isDbConnected });
 
 // --- Admin Monitoring Middleware ---
 // Refuses the public default key from source control (see auth.ts).
