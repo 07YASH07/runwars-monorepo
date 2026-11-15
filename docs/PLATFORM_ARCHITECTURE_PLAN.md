@@ -1,6 +1,6 @@
 # StrideClash Platform — Phase 1 Audit & Architecture Plan
 
-Date: 2026-11-15 · Branch: `v2-dev` (HEAD `69b031c`) · Status: **Phases 1–3 committed locally (a45c498, 3987349; not deployed) · Phase 4 implemented locally, uncommitted; migration v6 tested only on throwaway databases**
+Date: 2026-11-15 · Branch: `v2-dev` (HEAD `69b031c`) · Status: **Phases 1–4 committed locally (a45c498, 3987349, e024ed7; not deployed) · Phase 5 implemented locally, uncommitted · migrations v6 (admin) and v7 (indexes) tested only on throwaway databases**
 
 ---
 
@@ -97,7 +97,7 @@ Indexes and pagination (keyset on `created_at,id`) ship with each table. Migrati
 | **2 — Design system + public website** ✅ built locally, awaiting deploy approval | `packages/ui`, `apps/web` public routes | Existing website copy, mobile `theme/tokens.ts` colours, `/leaderboard`, `/health`, `/api/feed` | Home, About, Features, How it works, Community, Leaderboard, Player profiles, Download, News (from `announcements`), Contact, Privacy, Terms, Account deletion page; real live stats via a new cached `GET /api/public/stats` | New Render Static Site; CORS allow-list |
 | **3 — Player portal** ✅ built locally (photo uploads, Google sign-in deferred) | `apps/web` `/app/*` | All existing auth/social/runs endpoints | Login/register, profile + avatar/cover, followers, activity history, stats, achievements, territories, ranking, feed/likes/comments, settings | Minimal new endpoints (paginated history, stats aggregates) |
 | **4 — Admin auth + RBAC + audit** ✅ built locally; production migration and first Super Admin await owner approval | Backend `admin` module, `apps/admin` login | Existing admin pages | Per-admin login, roles, permission middleware, audit log, retire shared secret | Migration (Phase 4 objects); you designate the first Super Admin |
-| **5 — Admin dashboard** | Real DAU/WAU/MAU, runs, distance, territories, posts, growth charts | Existing `/api/admin/stats`, `/analytics`, `/heatmap` | Paginated, indexed aggregate queries | — |
+| **5 — Admin dashboard** ✅ built locally; v7 index migration awaits approval | Real DAU/WAU/MAU, runs, distance, territories, posts, growth charts | Existing `/api/admin/stats`, `/analytics`, `/heatmap` | Paginated, indexed aggregate queries | — |
 | **6 — User/run/territory/battle mgmt** | Suspend/ban with reasons, run review + flags, territory map/edit/history, battle history/disputes | Existing user inspector, run anti-cheat | Battles persisted (fixes A5) | Migration (Phase 6 objects) |
 | **7 — Community & moderation** | Reports, content removal, moderation history; user-side "report" in app & web | Existing posts/comments | Report flow + moderation queue | Migration; small mobile update |
 | **8 — Rankings, XP, achievements, notifications** | Weekly/monthly/seasonal ranks, XP/levels, streaks, achievement catalogue, in-app notifications, push campaigns with targeting + history | Existing leaderboard, 3 achievements, push broadcaster | Mobile + web UI for each | Migration; mobile release |

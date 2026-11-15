@@ -585,7 +585,7 @@ test('admin: player tokens, forged tokens and admin tokens used as player tokens
 test('admin: every role gets exactly its permissions (server-side)', async () => {
   const matrix = [
     ['GET', '/api/admin/stats', ['super_admin', 'admin', 'moderator', 'support', 'analyst']],
-    ['GET', '/api/admin/analytics', ['super_admin', 'admin', 'analyst']],
+    ['GET', '/api/admin/analytics/timeseries', ['super_admin', 'admin', 'analyst']],
     ['GET', '/api/admin/users', ['super_admin', 'admin', 'moderator', 'support']],
     ['GET', '/api/admin/audit', ['super_admin', 'admin']],
     ['GET', '/api/admin/health-detail', ['super_admin', 'admin']],
@@ -785,4 +785,189 @@ test('admin: grant-super-admin script is dry-run by default and audited when app
   assert.equal(log.length, 1);
   assert.equal(log[0].actor_role, 'system');
   assert.notEqual(run('--email', target.email, '--confirm', target.email, '--apply').status, 0, 'refuses an existing Super Admin');
+});
+
+// ─── Admin analytics (Phase 5) ────────────────────────────────────────────────
+
+const DAY = 86400000;
+const isoDay = (d) => new Date(d).toISOString().slice(0, 10);
+const today = isoDay(Date.now());
+const daysAgo = (n) => isoDay(Date.now() - n * DAY);
+// Each call gets a unique query string so the 60 s response cache never hides fresh data in tests.
+const fresh = () => `&_t=${uniq()}`;
+
+test('analytics: every endpoint requires the right admin permission', async () => {
+  const urls = ['/api/admin/analytics/overview', '/api/admin/analytics/timeseries', '/api/admin/analytics/leaderboard', '/api/admin/analytics/engagement'];
+  for (const u of urls) {
+    assert.equal((await api('GET', u)).status, 401, u + ' anonymous');
+    assert.equal((await api('GET', u, { token: staff.super_admin.userToken })).status, 401, u + ' player token');
+  }
+  // Re-login: some Phase 4 tests changed sessions.
+  for (const role of ['analyst', 'support', 'admin']) staff[role].adminToken = (await adminLogin(staff[role])).body.token;
+  const expect = {
+    '/api/admin/analytics/overview': { analyst: 200, support: 200, admin: 200 },
+    '/api/admin/analytics/timeseries': { analyst: 200, support: 403, admin: 200 },
+    '/api/admin/analytics/leaderboard': { analyst: 200, support: 403, admin: 200 },
+    '/api/admin/analytics/engagement': { analyst: 200, support: 403, admin: 200 },
+  };
+  for (const [u, byRole] of Object.entries(expect)) {
+    for (const [role, status] of Object.entries(byRole)) {
+      assert.equal((await api('GET', u + '?x=1' + fresh(), as(role))).status, status, `${role} ${u}`);
+    }
+  }
+  // The old fixed 7-day endpoint is gone.
+  assert.equal((await api('GET', '/api/admin/analytics', as('admin'))).status, 404);
+});
+
+test('analytics: date ranges are validated', async () => {
+  for (const q of ['from=2026-02-30', 'to=nope', `from=${today}&to=${daysAgo(3)}`, `from=2020-01-01&to=${today}`]) {
+    const r = await api('GET', `/api/admin/analytics/overview?${q}`, as('admin'));
+    assert.equal(r.status, 400, q);
+  }
+  const ok = await api('GET', `/api/admin/analytics/overview?from=${daysAgo(6)}&to=${today}`, as('admin'));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.range.days, 7);
+});
+
+test('analytics: overview matches the database exactly', async () => {
+  const from = daysAgo(29), to = today;
+  const fromTs = from + 'T00:00:00Z', toTs = new Date(Date.parse(to + 'T00:00:00Z') + DAY).toISOString();
+  const r = await api('GET', `/api/admin/analytics/overview?from=${from}&to=${to}${fresh()}`, as('analyst'));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const [db] = await sql(`SELECT
+      (SELECT COUNT(*) FROM users)::int AS players,
+      (SELECT COUNT(*) FROM runs)::int AS activities,
+      (SELECT COUNT(*) FROM territories)::int AS zones_held,
+      (SELECT COUNT(*) FROM posts)::int AS posts,
+      (SELECT COUNT(*) FROM likes)::int AS likes,
+      (SELECT COUNT(*) FROM comments)::int AS comments,
+      (SELECT COUNT(*) FROM users WHERE created_at >= $1 AND created_at < $2)::int AS new_players,
+      (SELECT COUNT(*) FROM runs WHERE created_at >= $1 AND created_at < $2)::int AS r_activities,
+      (SELECT COALESCE(SUM(distance_meters),0) FROM runs WHERE created_at >= $1 AND created_at < $2)::float AS r_distance,
+      (SELECT COUNT(*) FROM territories WHERE claimed_at >= $1 AND claimed_at < $2)::int AS r_zones`, [fromTs, toTs]);
+  const t = r.body.totals;
+  for (const k of ['players', 'activities', 'zones_held', 'posts', 'likes', 'comments']) assert.equal(t[k], db[k], 'totals.' + k);
+  assert.equal(r.body.inRange.new_players, db.new_players);
+  assert.equal(r.body.inRange.activities, db.r_activities);
+  assert.ok(Math.abs(r.body.inRange.distance_meters - db.r_distance) < 1e-6);
+  assert.equal(r.body.inRange.zones_claimed, db.r_zones);
+  assert.ok(db.r_activities > 0 && db.new_players > 0, 'earlier tests created data');
+  // Activity-type breakdown adds up.
+  const sumActs = r.body.byActivityType.reduce((s, x) => s + x.activities, 0);
+  assert.equal(sumActs, db.r_activities);
+  assert.deepEqual(r.body.byActivityType.map(x => x.activity_type), ['run', 'walk', 'cycle']);
+  // DAU/WAU/MAU = distinct players with an activity, post, comment or like in the last 1/7/30 days.
+  const end = toTs;
+  const [act] = await sql(`WITH e AS (SELECT user_id, created_at FROM runs UNION ALL SELECT user_id, created_at FROM posts
+                                      UNION ALL SELECT user_id, created_at FROM comments UNION ALL SELECT user_id, created_at FROM likes)
+    SELECT COUNT(DISTINCT user_id) FILTER (WHERE created_at >= $1::timestamptz - interval '1 day' AND created_at < $1)::int AS dau,
+           COUNT(DISTINCT user_id) FILTER (WHERE created_at >= $1::timestamptz - interval '7 days' AND created_at < $1)::int AS wau,
+           COUNT(DISTINCT user_id) FILTER (WHERE created_at >= $1::timestamptz - interval '30 days' AND created_at < $1)::int AS mau FROM e`, [end]);
+  assert.deepEqual({ dau: r.body.activePlayers.dau, wau: r.body.activePlayers.wau, mau: r.body.activePlayers.mau }, act);
+  assert.ok(act.dau > 0);
+  // Account statuses are reported (migration v6 is present here).
+  assert.ok(r.body.accountStatus && r.body.accountStatus.active > 0);
+});
+
+test('analytics: date range, previous period and test-account exclusion use real rows', async () => {
+  const p = await makeAccount('backdated', null);
+  const mock = 'mock-user-' + uniq();
+  await sql(`INSERT INTO users (id, display_name, created_at) VALUES ($1, 'Mock Tester', NOW() - interval '45 days')`, [mock]);
+  // A 5 km run 45 days ago by the mock account and a 3 km run 40 days ago by a real player.
+  await sql(`INSERT INTO runs (user_id, distance_meters, activity_type, created_at) VALUES ($1, 5000, 'cycle', NOW() - interval '45 days'), ($2, 3000, 'walk', NOW() - interval '40 days')`, [mock, p.id]);
+  const recent = await api('GET', `/api/admin/analytics/overview?from=${daysAgo(29)}&to=${today}${fresh()}`, as('admin'));
+  const old = await api('GET', `/api/admin/analytics/overview?from=${daysAgo(59)}&to=${daysAgo(30)}${fresh()}`, as('admin'));
+  assert.equal(old.body.inRange.activities, 2, 'only the backdated runs fall 30–59 days ago');
+  assert.equal(old.body.inRange.distance_meters, 8000);
+  assert.equal(old.body.byActivityType.find(x => x.activity_type === 'cycle').activities, 1);
+  assert.equal(recent.body.previous.activities, 2, 'previous 30-day period');
+  const excl = await api('GET', `/api/admin/analytics/overview?from=${daysAgo(59)}&to=${daysAgo(30)}&exclude_test=1${fresh()}`, as('admin'));
+  assert.equal(excl.body.inRange.activities, 1, 'mock-user run excluded');
+  assert.equal(excl.body.range.excludeTest, true);
+  const all = await api('GET', `/api/admin/analytics/overview?x=1${fresh()}`, as('admin'));
+  const allEx = await api('GET', `/api/admin/analytics/overview?exclude_test=1${fresh()}`, as('admin'));
+  const mocks = (await sql(`SELECT COUNT(*)::int n FROM users WHERE id LIKE 'mock-user-%'`))[0].n;
+  assert.equal(all.body.totals.players - allEx.body.totals.players, mocks);
+});
+
+test('analytics: time series buckets add up to the overview', async () => {
+  const from = daysAgo(29), to = today;
+  const ov = await api('GET', `/api/admin/analytics/overview?from=${from}&to=${to}${fresh()}`, as('analyst'));
+  const ts = await api('GET', `/api/admin/analytics/timeseries?from=${from}&to=${to}&interval=day${fresh()}`, as('analyst'));
+  assert.equal(ts.status, 200);
+  assert.equal(ts.body.points.length, 30, 'one point per day');
+  assert.equal(ts.body.points[0].bucket, from);
+  assert.equal(ts.body.points[29].bucket, to);
+  const sum = (k) => ts.body.points.reduce((s, p) => s + p[k], 0);
+  assert.equal(sum('activities'), ov.body.inRange.activities);
+  assert.equal(sum('new_players'), ov.body.inRange.new_players);
+  assert.equal(sum('posts'), ov.body.inRange.posts);
+  assert.equal(sum('likes'), ov.body.inRange.likes);
+  assert.equal(sum('runs') + sum('walks') + sum('rides'), sum('activities'));
+  assert.equal(ts.body.points[29].total_players, ov.body.totals.players, 'cumulative players end at the total');
+  const weekly = await api('GET', `/api/admin/analytics/timeseries?from=${from}&to=${to}&interval=week${fresh()}`, as('analyst'));
+  assert.ok(weekly.body.points.length >= 5 && weekly.body.points.length <= 6);
+  assert.equal(weekly.body.points.reduce((s, p) => s + p.activities, 0), ov.body.inRange.activities);
+  const monthly = await api('GET', `/api/admin/analytics/timeseries?from=${daysAgo(400)}&to=${to}&interval=month${fresh()}`, as('analyst'));
+  assert.ok(monthly.body.points.length >= 14 && monthly.body.points.length <= 15);
+  assert.ok(monthly.body.points.every(p => p.bucket.endsWith('-01')));
+  const bad = await api('GET', `/api/admin/analytics/timeseries?interval=year;DROP${fresh()}`, as('analyst'));
+  assert.equal(bad.body.interval, 'day', 'unknown interval falls back to day');
+});
+
+test('analytics: leaderboard ranks real totals and paginates without gaps', async () => {
+  const from = daysAgo(59), to = today;
+  const full = await api('GET', `/api/admin/analytics/leaderboard?metric=distance&from=${from}&to=${to}&limit=50${fresh()}`, as('analyst'));
+  assert.equal(full.status, 200);
+  const [db] = await sql(`SELECT COUNT(*)::int n FROM (SELECT user_id FROM runs WHERE created_at >= $1 AND created_at < $2 GROUP BY user_id HAVING SUM(distance_meters) > 0) x`,
+    [from + 'T00:00:00Z', new Date(Date.parse(to + 'T00:00:00Z') + DAY).toISOString()]);
+  assert.equal(full.body.total, db.n);
+  const values = full.body.items.map(i => i.value);
+  assert.deepEqual(values, [...values].sort((a, b) => b - a), 'sorted by value');
+  assert.equal(full.body.items[0].rank, 1);
+  const pages = [];
+  for (let off = 0; off < full.body.total; off += 2) {
+    const pg = await api('GET', `/api/admin/analytics/leaderboard?metric=distance&from=${from}&to=${to}&limit=2&offset=${off}${fresh()}`, as('analyst'));
+    pages.push(...pg.body.items.map(i => i.id));
+  }
+  assert.deepEqual(pages, full.body.items.map(i => i.id), 'pages concatenate to the full list');
+  const walks = await api('GET', `/api/admin/analytics/leaderboard?metric=activities&activity=walk&from=${from}&to=${to}${fresh()}`, as('analyst'));
+  const [w] = await sql(`SELECT COUNT(DISTINCT user_id)::int n FROM runs WHERE activity_type = 'walk' AND created_at >= NOW() - interval '60 days'`);
+  assert.equal(walks.body.total, w.n);
+  for (const m of ['zones', 'area', 'posts']) assert.equal((await api('GET', `/api/admin/analytics/leaderboard?metric=${m}${fresh()}`, as('analyst'))).status, 200, m);
+  assert.equal((await api('GET', `/api/admin/analytics/leaderboard?metric=password_hash${fresh()}`, as('analyst'))).status, 400);
+  assert.equal((await api('GET', `/api/admin/analytics/leaderboard?activity=boat${fresh()}`, as('analyst'))).status, 400);
+});
+
+test('analytics: engagement figures and top posts come from real likes and comments', async () => {
+  const r = await api('GET', `/api/admin/analytics/engagement?limit=5${fresh()}`, as('analyst'));
+  assert.equal(r.status, 200);
+  const [db] = await sql(`WITH p AS (SELECT id FROM posts WHERE created_at >= NOW() - interval '30 days')
+    SELECT (SELECT COUNT(*) FROM p)::int posts, (SELECT COUNT(*) FROM likes l JOIN p ON p.id = l.post_id)::int likes,
+           (SELECT COUNT(*) FROM comments c JOIN p ON p.id = c.post_id)::int comments`);
+  assert.equal(r.body.totals.posts, db.posts);
+  assert.equal(r.body.totals.likes_on_posts, db.likes);
+  assert.equal(r.body.totals.comments_on_posts, db.comments);
+  assert.equal(r.body.byPostType.reduce((s, x) => s + x.posts, 0), db.posts);
+  const top = r.body.topPosts.items;
+  assert.ok(top.every((p, i) => i === 0 || top[i - 1].likes + top[i - 1].comments >= p.likes + p.comments), 'sorted by engagement');
+  assert.ok(top.every(p => p.excerpt.length <= 160));
+});
+
+test('analytics: responses never contain coordinates, routes, emails or password hashes', async () => {
+  const bodies = [];
+  for (const u of ['overview', 'timeseries', 'leaderboard', 'engagement', 'leaderboard?metric=zones', 'leaderboard?metric=area']) {
+    bodies.push(JSON.stringify((await api('GET', `/api/admin/analytics/${u}${u.includes('?') ? '' : '?x=1'}${fresh()}`, as('admin'))).body));
+  }
+  const all = bodies.join('\n');
+  for (const k of ['latitude', 'longitude', 'route_points', 'polygon', 'coordinates', 'email', 'password']) assert.ok(!all.includes(k), 'leaked ' + k);
+});
+
+test('analytics: identical requests are served from the 60 s cache', async () => {
+  const q = `/api/admin/analytics/overview?from=${daysAgo(9)}&to=${today}&_t=cache-${uniq()}`;
+  const a = await api('GET', q, as('analyst'));
+  await makeAccount('aftercache', null);
+  const b = await api('GET', q, as('analyst'));
+  assert.equal(b.body.generatedAt, a.body.generatedAt);
+  assert.equal(b.body.inRange.new_players, a.body.inRange.new_players, 'cached snapshot');
 });
