@@ -44,3 +44,31 @@ export function formatRelative(iso: string | null | undefined): string {
 export function safeColor(c: string | null | undefined, fallback = '#38BDF8'): string {
   return c && /^#[0-9a-f]{3,8}$/i.test(c) ? c : fallback;
 }
+
+export function formatDuration(seconds: number | null | undefined): string {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min ${sec.toString().padStart(2, '0')} s`;
+  return `${sec} s`;
+}
+
+/** Pace in min:sec per km. */
+export function formatPace(secondsPerKm: number | null | undefined): string {
+  if (!secondsPerKm || !Number.isFinite(secondsPerKm)) return '—';
+  const total = Math.round(secondsPerKm);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${s.toString().padStart(2, '0')} /km`;
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+export const ACTIVITY_LABEL: Record<string, string> = { run: 'Run', walk: 'Walk', cycle: 'Ride' };

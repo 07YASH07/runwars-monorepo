@@ -4,11 +4,14 @@ import { BrowserRouter } from 'react-router-dom';
 import '@strideclash/ui/styles.css';
 import './site.css';
 import { AppRoutes } from './App';
+import { AuthProvider } from './portal/auth';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>
-      <AppRoutes />
+      <AuthProvider>
+        <AppRoutes />
+      </AuthProvider>
     </BrowserRouter>
   </StrictMode>
 );

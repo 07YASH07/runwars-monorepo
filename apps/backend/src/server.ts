@@ -22,6 +22,7 @@ import {
 } from './auth';
 import { localStore, LocalUser } from './localStore';
 import { registerPublicStatsRoute } from './routes/publicStats';
+import { registerMeRoutes } from './routes/me';
 import {
   LivePlayerState,
   Territory,
@@ -869,6 +870,9 @@ app.get('/health', async (req, res) => {
 
 // Public website: cached, read-only headline statistics.
 registerPublicStatsRoute(app, { pool, isDbConnected: () => isDbConnected });
+
+// Player portal: the signed-in user's own history, zones and rank.
+registerMeRoutes(app, { pool, requireAuth, runSummaryRow });
 
 // --- Admin Monitoring Middleware ---
 // Refuses the public default key from source control (see auth.ts).
@@ -1739,17 +1743,25 @@ app.post(['/profile/update', '/api/profile/update'], requireAuth, async (req, re
     }
     const clearAvatar = avatarUrl === '';
     const clearCover = coverImageUrl === '';
-    if (clearAvatar || clearCover) {
+    // An explicitly empty bio clears it (the upsert below cannot, as it keeps old values for null).
+    const clearBio = bio === '';
+    if (clearAvatar || clearCover || clearBio) {
       if (isDbConnected) {
         await pool.query(
           `UPDATE users SET avatar_url = CASE WHEN $2 THEN NULL ELSE avatar_url END,
-                            cover_image_url = CASE WHEN $3 THEN NULL ELSE cover_image_url END WHERE id = $1`,
-          [userId, clearAvatar, clearCover]
+                            cover_image_url = CASE WHEN $3 THEN NULL ELSE cover_image_url END,
+                            bio = CASE WHEN $4 THEN NULL ELSE bio END WHERE id = $1`,
+          [userId, clearAvatar, clearCover, clearBio]
         );
       }
-      localStore.upsertUser(userId, { ...(clearAvatar ? { avatar_url: '' } : {}), ...(clearCover ? { cover_image_url: '' } : {}) });
+      localStore.upsertUser(userId, {
+        ...(clearAvatar ? { avatar_url: '' } : {}),
+        ...(clearCover ? { cover_image_url: '' } : {}),
+        ...(clearBio ? { bio: '' } : {}),
+      });
       if (clearAvatar) avatarUrl = undefined;
       if (clearCover) coverImageUrl = undefined;
+      if (clearBio) bio = undefined;
     }
     localStore.upsertUser(userId, {
       display_name: displayName,

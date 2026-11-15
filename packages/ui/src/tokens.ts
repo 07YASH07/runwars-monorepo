@@ -35,13 +35,27 @@ export const breakpoints = { sm: 640, md: 900, lg: 1200 } as const;
 export const fontStack =
   "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
 
-/** Runner classes, matching CLASS_THEMES in the Android app. */
+/**
+ * Runner classes, matching CHARACTER_EMOJI in packages/shared/src/types.ts.
+ * New accounts choose from SIGNUP_CLASSES (the Android sign-up screen's list);
+ * titan and ghost exist on older accounts.
+ */
 export const runnerClasses = {
-  scout: { name: 'Scout', color: '#00FF88', emoji: '⚡' },
-  warrior: { name: 'Warrior', color: '#FF2A55', emoji: '⚔️' },
+  warrior: { name: 'Warrior', color: '#EF4444', emoji: '⚔️' },
+  ninja: { name: 'Ninja', color: '#8A2BE2', emoji: '🥷' },
+  mage: { name: 'Mage', color: '#38BDF8', emoji: '🧙' },
+  scout: { name: 'Scout', color: '#22C55E', emoji: '⚡' },
   titan: { name: 'Titan', color: '#00BFFF', emoji: '🛡️' },
   ghost: { name: 'Ghost', color: '#9D00FF', emoji: '👻' },
 } as const;
+
+export const SIGNUP_CLASSES = ['warrior', 'ninja', 'mage', 'scout'] as const;
+
+/** Territory colours offered at sign-up (TERRITORY_COLORS in packages/shared). */
+export const territoryColors = [
+  '#FF4D4D', '#FF8C00', '#FFD700', '#ADFF2F', '#00FA9A', '#00CED1', '#1E90FF', '#7B68EE', '#DA70D6', '#FF69B4',
+  '#FF6347', '#40E0D0', '#9ACD32', '#6495ED', '#DC143C', '#00BFFF', '#32CD32', '#FF1493', '#8A2BE2', '#20B2AA',
+] as const;
 
 export type RunnerClass = keyof typeof runnerClasses;
 

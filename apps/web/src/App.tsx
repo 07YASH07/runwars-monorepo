@@ -11,8 +11,16 @@ import News from './pages/News';
 import Download from './pages/Download';
 import Contact from './pages/Contact';
 import { DeleteAccount, NotFound, Privacy, Terms } from './pages/Legal';
+import { LoginPage, RegisterPage } from './portal/AuthPages';
+import { PortalLayout } from './portal/PortalLayout';
+import Dashboard from './portal/Dashboard';
+import Activities from './portal/Activities';
+import Zones from './portal/Zones';
+import Feed from './portal/Feed';
+import Friends from './portal/Friends';
+import Settings from './portal/Settings';
 
-/** Public website routes. The player portal (/app/*) arrives in Phase 3. */
+/** Public website routes plus the signed-in player portal under /app. */
 export function AppRoutes() {
   return (
     <Routes>
@@ -30,6 +38,16 @@ export function AppRoutes() {
         <Route path="privacy" element={<Privacy />} />
         <Route path="terms" element={<Terms />} />
         <Route path="delete-account" element={<DeleteAccount />} />
+        <Route path="login" element={<LoginPage />} />
+        <Route path="register" element={<RegisterPage />} />
+        <Route path="app" element={<PortalLayout />}>
+          <Route index element={<Dashboard />} />
+          <Route path="activities" element={<Activities />} />
+          <Route path="zones" element={<Zones />} />
+          <Route path="feed" element={<Feed />} />
+          <Route path="friends" element={<Friends />} />
+          <Route path="settings" element={<Settings />} />
+        </Route>
         <Route path="*" element={<NotFound />} />
       </Route>
     </Routes>

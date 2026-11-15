@@ -421,3 +421,102 @@ test('public stats: real database counts, cached, no auth needed', async () => {
   const again = await api('GET', '/api/public/stats');
   assert.equal(again.body.generatedAt, s.generatedAt);
 });
+
+// ─── Player portal (/api/me/*) ───────────────────────────────────────────────
+
+test('portal endpoints require login', async () => {
+  for (const url of ['/api/me/runs', '/api/me/territories', '/api/me/rank']) {
+    assert.equal((await api('GET', url)).status, 401, url);
+    assert.equal((await api('GET', url, { token: 'garbage' })).status, 401, url);
+  }
+});
+
+test('portal: own activity history is paginated, complete and private', async () => {
+  const reg = await api('POST', '/api/auth/register', { body: { email: `carol_${uniq()}@test.local`, password: 'pass9012', displayName: 'Carol Test' } });
+  const C = { token: reg.body.token, id: reg.body.user.id };
+  // Five runs, far from the other tests' arena so no zone battles happen.
+  for (let k = 0; k < 5; k++) {
+    const pts = route(12, Date.now() - (k + 2) * 3600000).map(p => ({ ...p, latitude: p.latitude + 0.02 + k * 0.01 }));
+    const r = await api('POST', '/api/runs', { token: C.token, body: { routePoints: pts, activityType: 'run', claim: { color: '#38BDF8' } } });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+  }
+  const seen = [];
+  let cursor = null;
+  let pages = 0;
+  do {
+    const r = await api('GET', `/api/me/runs?limit=2${cursor ? `&before=${encodeURIComponent(cursor)}` : ''}`, { token: C.token });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.ok(r.body.items.length <= 2);
+    for (const it of r.body.items) {
+      assert.ok(it.route_points.length > 0, 'owner sees own route');
+      assert.ok(it.distance_meters > 0);
+      seen.push(it.id);
+    }
+    cursor = r.body.nextCursor;
+    pages++;
+  } while (cursor && pages < 10);
+  assert.equal(pages, 3);
+  assert.equal(seen.length, 5);
+  assert.equal(new Set(seen).size, 5, 'no duplicates across pages');
+
+  // Alice's history never contains Carol's runs, and vice versa.
+  const a = await api('GET', '/api/me/runs?limit=50', { token: A.token });
+  assert.ok(a.body.items.length >= 1);
+  assert.ok(!a.body.items.some(it => seen.includes(it.id)));
+
+  const bad = await api('GET', '/api/me/runs?before=not-a-cursor', { token: C.token });
+  assert.equal(bad.status, 400);
+  const injection = await api('GET', `/api/me/runs?before=${encodeURIComponent("2026-01-01T00:00:00.000000Z|1;DROP TABLE runs")}`, { token: C.token });
+  assert.equal(injection.status, 400);
+
+  // Zones: only Carol's, with totals and pagination.
+  const z1 = await api('GET', '/api/me/territories?limit=3', { token: C.token });
+  assert.equal(z1.status, 200);
+  assert.equal(z1.body.totals.zones, 5);
+  assert.equal(z1.body.items.length, 3);
+  assert.ok(z1.body.items.every(t => t.polygon.length > 0 && t.area_square_meters > 0));
+  const z2 = await api('GET', `/api/me/territories?limit=3&before=${encodeURIComponent(z1.body.nextCursor)}`, { token: C.token });
+  assert.equal(z2.body.items.length, 2);
+  assert.equal(z2.body.nextCursor, null);
+  const zoneIds = [...z1.body.items, ...z2.body.items].map(t => t.id);
+  assert.equal(new Set(zoneIds).size, 5);
+  const za = await api('GET', '/api/me/territories', { token: A.token });
+  assert.ok(!za.body.items.some(t => zoneIds.includes(t.id)), 'never returns other players\' zones');
+
+  // Rank: consistent with the leaderboard ordering.
+  const rank = await api('GET', '/api/me/rank?metric=zones', { token: C.token });
+  assert.equal(rank.status, 200);
+  assert.equal(rank.body.value, 5);
+  assert.ok(rank.body.position >= 1 && rank.body.position <= rank.body.rankedPlayers);
+  const lb = await api('GET', '/leaderboard?metric=zones');
+  const better = lb.body.filter(r => r.total_zones > 5).length;
+  assert.equal(rank.body.position, better + 1);
+});
+
+test('portal: players with nothing recorded are unranked', async () => {
+  const r = await api('GET', '/api/me/rank?metric=distance&activity=cycle', { token: B.token });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.position, null);
+  assert.equal(r.body.value, 0);
+  const weird = await api('GET', '/api/me/rank?metric=password_hash&activity=x', { token: B.token });
+  assert.equal(weird.status, 200);
+  assert.equal(weird.body.metric, 'territory', 'unknown metric falls back to the whitelist');
+});
+
+test('profile: an empty bio clears it; omitted fields are kept', async () => {
+  const set = await api('POST', '/api/profile/update', { token: B.token, body: { bio: 'Morning runner' } });
+  assert.equal(set.status, 200);
+  const before = (await api('GET', `/api/profile/${B.id}`)).body.user;
+  assert.equal(before.bio, 'Morning runner');
+  const cleared = await api('POST', '/api/profile/update', { token: B.token, body: { bio: '' } });
+  assert.equal(cleared.status, 200);
+  const p = (await api('GET', `/api/profile/${B.id}`)).body.user;
+  assert.equal(p.bio, '');
+  assert.equal(p.display_name, before.display_name, 'name untouched');
+  // Omitting bio entirely leaves it alone.
+  await api('POST', '/api/profile/update', { token: B.token, body: { bio: 'Back again' } });
+  await api('POST', '/api/profile/update', { token: B.token, body: { color: '#FF8C00' } });
+  const q = (await api('GET', `/api/profile/${B.id}`)).body.user;
+  assert.equal(q.bio, 'Back again');
+  assert.equal(q.color, '#FF8C00');
+});

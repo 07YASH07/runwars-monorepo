@@ -203,7 +203,8 @@ p {
   font-size: 16px;
 }
 
-.sc-btn[aria-pressed='true'] {
+.sc-btn[aria-pressed='true'],
+.sc-btn[aria-checked='true'] {
   background: var(--sc-bg-elevated);
   border-color: var(--sc-secondary);
   color: var(--sc-text);
@@ -409,4 +410,89 @@ p {
 .sc-table td.sc-num,
 .sc-table th.sc-num {
   text-align: right;
+}
+
+/* Forms */
+.sc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.sc-label {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--sc-text);
+}
+
+.sc-hint {
+  font-size: 13px;
+  color: var(--sc-text-muted);
+}
+
+.sc-input,
+.sc-textarea,
+.sc-select {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: var(--sc-radius-sm);
+  border: 1px solid var(--sc-border-strong);
+  background: var(--sc-bg-surface);
+  color: var(--sc-text);
+  font: inherit;
+}
+
+.sc-textarea {
+  min-height: 96px;
+  resize: vertical;
+}
+
+.sc-input:focus,
+.sc-textarea:focus,
+.sc-select:focus {
+  outline: none;
+  border-color: var(--sc-secondary);
+  box-shadow: var(--sc-focus);
+}
+
+.sc-input[aria-invalid='true'],
+.sc-textarea[aria-invalid='true'] {
+  border-color: var(--sc-danger);
+}
+
+.sc-field-error {
+  font-size: 13px;
+  color: #fca5a5;
+}
+
+.sc-choice-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 0;
+  padding: 0;
+  margin: 0 0 16px;
+}
+
+.sc-choice-group legend {
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 8px;
+  padding: 0;
+}
+
+.sc-swatch {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 3px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.sc-swatch[aria-checked='true'] {
+  border-color: var(--sc-text);
+  box-shadow: 0 0 0 2px var(--sc-bg-canvas) inset;
 }

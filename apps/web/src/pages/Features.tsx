@@ -32,7 +32,7 @@ const FEATURES = [
   {
     icon: '🎖️',
     title: 'Achievements and rewards',
-    body: 'Earn badges for your first run, first zone and first post, and unlock avatars at distance milestones.',
+    body: 'Earn badges for milestones like your first zone, 10 km and 100 km totals, and unlock avatars as your distance grows.',
   },
   {
     icon: '🪙',

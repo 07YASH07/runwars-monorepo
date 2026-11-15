@@ -6,7 +6,7 @@ export const STEPS = [
   {
     title: 'Create your runner',
     short: 'Install the Android app, sign up and pick a runner class and colour.',
-    body: 'Install the StrideClash Android app and create an account with your email or Google. Choose a runner class (Scout, Warrior, Titan or Ghost) and the colour your zones will appear in on the map.',
+    body: 'Install the StrideClash Android app and create an account with your email or Google. Choose a runner class (Warrior, Ninja, Mage or Scout) and the colour your zones will appear in on the map.',
   },
   {
     title: 'Run, walk or ride',

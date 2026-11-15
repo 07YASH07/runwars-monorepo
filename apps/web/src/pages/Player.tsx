@@ -1,5 +1,7 @@
-import { Link, useParams } from 'react-router-dom';
-import { Avatar, Card, Container, Grid, Notice, Section, StatTile, colors } from '@strideclash/ui';
+import { useState } from 'react';
+import { Link, useLocation, useParams } from 'react-router-dom';
+import { Avatar, Button, Card, Container, Grid, Notice, Section, StatTile, buttonClass, colors } from '@strideclash/ui';
+import { useAuth } from '../portal/auth';
 import { api, safeImageUrl } from '../api';
 import type { PlayerProfile } from '../api';
 import { useApi } from '../useApi';
@@ -49,6 +51,8 @@ function PlayerView({ data }: { data: PlayerProfile }) {
   const avatar = safeImageUrl(user.avatar_url);
   const followers = data.followers?.length ?? 0;
   const following = data.following?.length ?? 0;
+  const { user: me } = useAuth();
+  const [followDelta, setFollowDelta] = useState(0);
 
   return (
     <div className="player">
@@ -69,9 +73,14 @@ function PlayerView({ data }: { data: PlayerProfile }) {
             <div className="player__badges">
               <ClassBadge type={user.character_type} />
               <span className="muted small">
-                {formatCount(followers)} followers · {formatCount(following)} following
+                {formatCount(followers + followDelta)} followers · {formatCount(following)} following
               </span>
             </div>
+            <FollowControl
+              targetId={user.id}
+              initiallyFollowing={data.followers.some((f) => f.id === me?.id)}
+              onChange={setFollowDelta}
+            />
           </div>
         </div>
         {user.bio && <p className="player__bio">{user.bio}</p>}
@@ -107,12 +116,66 @@ function PlayerView({ data }: { data: PlayerProfile }) {
           </div>
         )}
         <div className="player__cta">
-          <Notice title="Follow this runner in the app">
-            Following, liking and commenting are available in the StrideClash Android app.{' '}
-            <Link to="/download">Get the app</Link>
+          <Notice title="Like and comment on posts">
+            Sign in and open your <Link to="/app/feed">feed</Link> to like and comment, or use the StrideClash app.
           </Notice>
         </div>
       </Container>
+    </div>
+  );
+}
+
+/** Follow / unfollow for signed-in visitors; a sign-in link otherwise. */
+function FollowControl({
+  targetId,
+  initiallyFollowing,
+  onChange,
+}: {
+  targetId: string;
+  initiallyFollowing: boolean;
+  onChange: (delta: number) => void;
+}) {
+  const { status, user, api } = useAuth();
+  const location = useLocation();
+  const [following, setFollowing] = useState(initiallyFollowing);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (status !== 'signed-in' || !api || !user) {
+    return (
+      <Link className={buttonClass('secondary', 'sm', 'player__follow')} to={`/login?next=${encodeURIComponent(location.pathname)}`}>
+        Log in to follow
+      </Link>
+    );
+  }
+  if (user.id === targetId) {
+    return (
+      <Link className={buttonClass('secondary', 'sm', 'player__follow')} to="/app/settings">
+        Edit profile
+      </Link>
+    );
+  }
+  const toggle = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (following) await api.unfollow(targetId);
+      else await api.follow(targetId);
+      const next = !following;
+      setFollowing(next);
+      onChange(next === initiallyFollowing ? 0 : next ? 1 : -1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="player__follow">
+      <Button variant={following ? 'secondary' : 'primary'} size="sm" onClick={toggle} disabled={busy} aria-pressed={following}>
+        {following ? 'Following ✓' : 'Follow'}
+      </Button>
+      {error && <span className="sc-field-error"> {error}</span>}
     </div>
   );
 }

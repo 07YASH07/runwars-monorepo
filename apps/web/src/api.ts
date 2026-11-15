@@ -41,6 +41,7 @@ export interface FeedPost {
   created_at: string;
   likes_count: number;
   comments_count: number;
+  is_liked?: boolean;
   territory_area: number | null;
 }
 
@@ -75,8 +76,8 @@ export interface PlayerProfile {
   user: ProfileUser;
   stats: { total_distance: number; total_runs: number; total_zones: number; total_territory: number };
   posts: ProfilePost[];
-  followers: unknown[];
-  following: unknown[];
+  followers: { id: string }[];
+  following: { id: string }[];
 }
 
 export class ApiError extends Error {
@@ -89,7 +90,18 @@ export class ApiError extends Error {
 // Render's free tier can take ~50 s to wake up, so allow a generous timeout.
 const TIMEOUT_MS = 60_000;
 
-async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+export interface RequestOptions {
+  signal?: AbortSignal;
+  /** Session token; sent as a bearer token, never stored in cookies. */
+  token?: string | null;
+  body?: unknown;
+}
+
+/** Fired when the server rejects the session token (expired or invalid). */
+export const UNAUTHORIZED_EVENT = 'strideclash:unauthorized';
+
+export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+  const { signal, token, body } = opts;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), TIMEOUT_MS);
   const onAbort = () => controller.abort(signal?.reason);
@@ -97,7 +109,16 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   try {
     let res: Response;
     try {
-      res = await fetch(config.apiUrl + path, { signal: controller.signal, headers: { Accept: 'application/json' } });
+      res = await fetch(config.apiUrl + path, {
+        method,
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
     } catch (err) {
       if (signal?.aborted) throw err;
       throw new ApiError(
@@ -110,11 +131,12 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     if (!res.ok) {
       let message = `Request failed (${res.status})`;
       try {
-        const body = await res.json();
-        if (body && typeof body.error === 'string') message = body.error;
+        const data = await res.json();
+        if (data && typeof data.error === 'string') message = data.error;
       } catch {
         /* non-JSON error body */
       }
+      if (res.status === 401 && token) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
       throw new ApiError(message, res.status);
     }
     return (await res.json()) as T;
@@ -122,6 +144,10 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
+}
+
+function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return request<T>('GET', path, { signal });
 }
 
 export const api = {

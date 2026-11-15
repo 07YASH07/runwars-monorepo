@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { Container, buttonClass } from '@strideclash/ui';
+import { useAuth } from '../portal/auth';
 
 const NAV = [
   { to: '/features', label: 'Features' },
@@ -21,6 +22,7 @@ const FOOTER = [
 export function Layout() {
   const [menuOpen, setMenuOpen] = useState(false);
   const { pathname } = useLocation();
+  const { status, logout } = useAuth();
 
   // Close the mobile menu and start each page at the top.
   useEffect(() => {
@@ -57,6 +59,20 @@ export function Layout() {
                 {item.label}
               </NavLink>
             ))}
+            {status === 'signed-in' ? (
+              <>
+                <NavLink to="/app" className="site-nav__link">
+                  My portal
+                </NavLink>
+                <button type="button" className={buttonClass('ghost', 'sm')} onClick={logout}>
+                  Log out
+                </button>
+              </>
+            ) : (
+              <NavLink to="/login" className="site-nav__link">
+                Log in
+              </NavLink>
+            )}
             <Link to="/download" className={buttonClass('primary', 'sm')}>
               Get the app
             </Link>
@@ -72,7 +88,9 @@ export function Layout() {
         <Container className="site-footer__inner">
           <div>
             <div className="brand brand--footer">
-              STRIDE<span className="brand__accent">CLASH</span>
+              <span>
+                STRIDE<span className="brand__accent">CLASH</span>
+              </span>
             </div>
             <p className="muted">Run, walk or ride to claim your streets.</p>
           </div>
