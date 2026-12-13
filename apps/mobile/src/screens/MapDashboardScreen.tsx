@@ -28,7 +28,7 @@ import MapView, { Polygon, Marker, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useAuth } from '@/context/AuthContext';
 import { useMultiplayer } from '@/hooks/useMultiplayer';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { CHARACTER_EMOJI, CharacterType } from '@runwars/shared';
 import {
   COLORS,
@@ -96,7 +96,7 @@ export default function MapDashboardScreen() {
   const [activeDispute, setActiveDispute] = useState<{
     rivalName: string;
     rivalColor: string;
-    areaSqm: number;
+    areaSqm?: number;
   } | null>(null);
 
   // Fetch player stats
@@ -119,10 +119,19 @@ export default function MapDashboardScreen() {
     }
   }, [user?.uid]);
 
-  // Request location & initial center
+  // Refresh HUD stats whenever returning to MAP or when territories update
+  useFocusEffect(
+    useCallback(() => {
+      fetchStats();
+    }, [fetchStats])
+  );
+
   useEffect(() => {
     fetchStats();
+  }, [fetchStats, territories.length]);
 
+  // Request location & initial center
+  useEffect(() => {
     (async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
@@ -155,7 +164,7 @@ export default function MapDashboardScreen() {
       setActiveDispute({
         rivalName: data.byPlayerName || 'Rival Runner',
         rivalColor: data.byPlayerColor || COLORS.crimson,
-        areaSqm: data.area || 850,
+        areaSqm: typeof data.area === 'number' ? data.area : undefined,
       });
     };
 
@@ -163,7 +172,7 @@ export default function MapDashboardScreen() {
     return () => {
       socketService.offEvent('territory:stolen', onStolen);
     };
-  }, [fetchStats, user?.uid, socketService]);
+  }, [user?.uid, socketService]);
 
   // Calculate Level and XP based on distance & territory
   const levelData = useMemo(() => {
@@ -188,7 +197,7 @@ export default function MapDashboardScreen() {
     return { val: Math.round(area).toLocaleString(), unit: 'M²' };
   }, [profileStats.total_territory]);
 
-  const handleRecenter = () => {
+  const handleRecenter = async () => {
     if (currentLocation && mapRef.current) {
       mapRef.current.animateToRegion(
         {
@@ -198,7 +207,16 @@ export default function MapDashboardScreen() {
         },
         500
       );
+      return;
     }
+    try {
+      const perm = await Location.getForegroundPermissionsAsync();
+      if (perm.status !== 'granted') return;
+      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      const coords = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
+      setCurrentLocation(coords);
+      mapRef.current?.animateToRegion({ ...coords, latitudeDelta: 0.012, longitudeDelta: 0.012 }, 500);
+    } catch {}
   };
 
   const handleStartConquest = () => {
@@ -257,6 +275,9 @@ export default function MapDashboardScreen() {
         {/* Live Multiplayer Rival Markers */}
         {livePlayers.map((p) => {
           if (p.userId === user?.uid) return null;
+          if (!p.currentPosition || (p.currentPosition.latitude === 0 && p.currentPosition.longitude === 0)) {
+            return null;
+          }
           return (
             <Marker
               key={p.userId}
@@ -341,7 +362,7 @@ export default function MapDashboardScreen() {
           />
           <StatBadge
             label="ACTIVE RIVALS"
-            value={livePlayers.length > 0 ? livePlayers.length : 1}
+            value={livePlayers.length}
             icon="👥"
             accentColor={COLORS.gold}
             style={styles.statChip}

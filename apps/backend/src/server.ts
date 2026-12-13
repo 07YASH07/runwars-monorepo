@@ -1,7 +1,6 @@
 import express from 'express';
 import http from 'http';
 import { Server, Socket } from 'socket.io';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import morgan from 'morgan';
 import path from 'path';
@@ -13,15 +12,22 @@ import { Expo } from 'expo-server-sdk';
 import {
   requireAuth,
   optionalAuth,
-  setAccountStatusLookup,
+  setAccountStateLookup,
   accountBlockedMessage,
   signUserToken,
-  socketUserId,
+  socketSession,
+  verifyUserToken,
+  bearer,
+  WEB_TOKEN_TTL,
   verifyFirebaseIdToken,
   createFirebaseCustomToken,
   firebaseCustomTokensEnabled,
 } from './auth';
-import { localStore, LocalUser } from './localStore';
+import { localStore, LocalUser, PUBLIC_SEED_PASSWORD_HASH } from './localStore';
+import { apiNotFound, corsMiddleware, createOriginPolicy, jsonErrorHandler, securityHeaders, serverError, trustProxyHops } from './security/http';
+import { RateLimiter, rateLimitMiddleware } from './security/rateLimit';
+import { registerAccountRoutes, passwordProblem } from './routes/account';
+import { purgeUserStorage, recordDeletion, recordStorageOutcome, removeAccountData } from './account/deletion';
 import { registerPublicStatsRoute } from './routes/publicStats';
 import { registerMeRoutes } from './routes/me';
 import { createAccountStatusCache } from './admin/accountStatus';
@@ -53,8 +59,32 @@ import {
 dotenv.config();
 
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+// Real client addresses behind Render's proxy (rate limits, audit log). Never "trust all".
+const proxyHops = trustProxyHops();
+if (proxyHops > 0) app.set('trust proxy', proxyHops);
+const originPolicy = createOriginPolicy(process.env.CORS_ORIGINS);
+console.log(
+  originPolicy.configured
+    ? `[Security] CORS allow-list: ${originPolicy.allowed.join(', ')}`
+    : '[Security] CORS_ORIGINS is not set: any website may call this API. Sessions are bearer tokens (no cookies), so this exposes no session, but set CORS_ORIGINS to the website and admin origins.'
+);
+app.use(securityHeaders());
+app.use(corsMiddleware(originPolicy));
 app.use(morgan('dev'));
+// One limiter for the whole process: API flood backstop per IP, write limits per account, auth throttles.
+const rateLimiter = new RateLimiter();
+const PER_IP_PER_MINUTE = Math.max(60, Number(process.env.RATE_LIMIT_PER_IP_PER_MINUTE) || 1200);
+app.use(
+  rateLimitMiddleware({
+    limiter: rateLimiter,
+    identify: (req) => {
+      const c = verifyUserToken(bearer(req));
+      return c.ok ? c.userId : null;
+    },
+    perIpPerMinute: PER_IP_PER_MINUTE,
+  })
+);
 // Images go to Firebase Storage, never through the API, so JSON bodies stay small.
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ limit: '1mb', extended: true }));
@@ -107,9 +137,11 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: originPolicy.configured ? (origin, cb) => cb(null, originPolicy.isAllowed(origin)) : '*',
     methods: ['GET', 'POST'],
   },
+  // Browsers send an Origin on WebSocket handshakes too; the Android app sends none.
+  allowRequest: (req, cb) => cb(null, originPolicy.isAllowed(req.headers.origin, req.headers.host)),
 });
 
 // --- PostgreSQL Connection ---
@@ -178,9 +210,16 @@ async function probeDb(timeoutMs = 5000): Promise<boolean> {
 const livePlayers = new Map<string, LivePlayerState>();
 const socketToUser = new Map<string, string>();
 const userToSocket = new Map<string, string>(); // userId -> socketId for targeted events
+/** Socket.IO room holding every authenticated connection of one account. */
+const userRoom = (userId: string) => 'user:' + userId;
 const pushTokens = new Map<string, string>();   // userId -> Expo push token
 const ongoingDbWrites = new Map<string, Promise<any>>();
 const lastAlerts = new Map<string, number>();   // spam prevention for invasion alerts
+const BOOST_DURATION_MS = 10 * 60 * 1000;
+const activeBoosts = new Map<string, number>(); // userId -> boost expiration epoch ms
+const recentSocketRunKeys = new Map<string, number>();
+const recentSocketClaimKeys = new Map<string, number>();
+const territoriesCache = new Map<string, Territory>();
 
 // Bounded exponential backoff on startup — never blocks the HTTP server from
 // starting; the fallback store answers requests while we retry in the background.
@@ -198,6 +237,14 @@ const lastAlerts = new Map<string, number>();   // spam prevention for invasion 
         console.log(`[Push] Loaded ${pushTokens.size} push tokens from database.`);
       } catch (err: any) {
         console.error('[Push] Failed to load push tokens:', redactUrl(err.message));
+      }
+      try {
+        const dbTerrs = await loadAllTerritories();
+        territoriesCache.clear();
+        dbTerrs.forEach((t) => territoriesCache.set(t.id, t));
+        console.log(`✅ [Database] Synced ${dbTerrs.length} territories from DB into live cache.`);
+      } catch (err: any) {
+        console.error('[Database] Failed to sync territories:', redactUrl(err.message));
       }
       return;
     }
@@ -273,8 +320,10 @@ async function getPlayerTotalDistance(userId: string): Promise<number> {
   return localStore.getUserStats(userId).total_distance;
 }
 
-// Delete territory from DB
+// Delete territory from DB + local mirror
 async function deleteTerritory(id: string) {
+  localStore.deleteTerritory(id);
+  if (!isDbConnected) return;
   try {
     await pool.query(`DELETE FROM territories WHERE id = $1`, [id]);
   } catch (err: any) {
@@ -314,26 +363,60 @@ function isOwnStorageImageUrl(raw: unknown, userId: string): boolean {
   return parts.length === 3 && /^(post|avatar|cover)-images$/.test(parts[0]) && parts[1] === userId && /^[\w.-]+$/.test(parts[2]);
 }
 
-// --- DB Helper Functions ---
+// --- Socket payload validation ---
+const SOCKET_EVENTS_PER_10S = 60;
+const HEX_COLOR = /^#[0-9a-fA-F]{3,8}$/;
 
-async function upsertUser(userId: string, data: Partial<{ email: string; display_name: string; character_type: string; color: string }>) {
-  localStore.upsertUser(userId, data);
-  if (isDbConnected) {
-    try {
-      await pool.query(
-        `INSERT INTO users (id, email, display_name, character_type, color)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (id) DO UPDATE SET
-           display_name = EXCLUDED.display_name,
-           character_type = EXCLUDED.character_type,
-           color = EXCLUDED.color`,
-        [userId, data.email || null, data.display_name || null, data.character_type || null, data.color || null]
-      );
-    } catch (err: any) {
-      console.error('[DB] upsertUser error:', err.message);
-    }
-  }
+/** Safe profile values from a playerJoin payload (used only for a brand-new row or as a fallback). */
+function cleanJoinProfile(p: any): { displayName: string; characterType: string; color: string } {
+  const name = typeof p?.displayName === 'string' ? p.displayName.trim().slice(0, 40) : '';
+  return {
+    displayName: name.length >= 2 ? name : 'Runner',
+    characterType: typeof p?.characterType === 'string' && /^[a-z_]{2,20}$/i.test(p.characterType) ? p.characterType : 'scout',
+    color: typeof p?.color === 'string' && HEX_COLOR.test(p.color) ? p.color : '#00BFFF',
+  };
 }
+
+/** Returns the stored profile, creating the row first if it is missing. */
+async function ensureUserProfile(userId: string, offered: { displayName: string; characterType: string; color: string }) {
+  // Offline mirror: only for accounts it does not know yet (never overwrites).
+  if (!localStore.getUserById(userId)) localStore.upsertUser(userId, { display_name: offered.displayName, character_type: offered.characterType, color: offered.color });
+  if (!isDbConnected) return null;
+  const r = await pool.query(
+    `WITH ins AS (
+       INSERT INTO users (id, display_name, character_type, color) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (id) DO NOTHING
+       RETURNING display_name, character_type, color
+     )
+     SELECT display_name, character_type, color FROM ins
+     UNION ALL
+     SELECT display_name, character_type, color FROM users WHERE id = $1
+     LIMIT 1`,
+    [userId, offered.displayName, offered.characterType, offered.color]
+  );
+  const row = r.rows[0];
+  if (!row) return null;
+  return {
+    displayName: row.display_name || offered.displayName,
+    characterType: row.character_type || offered.characterType,
+    color: row.color || offered.color,
+  };
+}
+
+const finite = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+
+function isValidLocationPayload(p: any): boolean {
+  return (
+    !!p &&
+    typeof p === 'object' &&
+    !!p.point &&
+    finite(p.point.latitude, -90, 90) &&
+    finite(p.point.longitude, -180, 180) &&
+    (p.speedKmh === undefined || finite(p.speedKmh, 0, 1000))
+  );
+}
+
+// --- DB Helper Functions ---
 
 function haversineDistance(p1: any, p2: any): number {
   const R = 6371000; // Earth radius in meters
@@ -368,7 +451,7 @@ function calculateDistance(points: any[]): number {
 }
 
 async function saveRun(userId: string, routePoints: any[], distanceMeters: number, activityType?: string, verification?: VerificationResult) {
-  localStore.addRun({
+  const localRun = localStore.addRun({
     user_id: userId,
     route_points: routePoints,
     distance_meters: distanceMeters,
@@ -403,10 +486,12 @@ async function saveRun(userId: string, routePoints: any[], distanceMeters: numbe
       console.error('[DB] saveRun error:', err.message);
     }
   }
-  return Date.now();
+  return localRun.id;
 }
 
 async function saveTerritory(territory: Territory, runId?: number | null) {
+  localStore.saveTerritory(territory);
+  if (!isDbConnected) return;
   try {
     if (await gameplaySchema.isReady()) {
       const b = boundsOf(territory.polygonCoordinates);
@@ -458,6 +543,9 @@ async function saveTerritory(territory: Territory, runId?: number | null) {
 }
 
 async function loadAllTerritories(): Promise<Territory[]> {
+  if (!isDbConnected) {
+    return localStore.getAllTerritories();
+  }
   try {
     const result = await pool.query(
       `SELECT t.id, t.owner_id, t.polygon_coordinates, t.area_square_meters, t.color, t.run_session_id, t.claimed_at, t.avg_speed_kmh, t.activity_type,
@@ -480,17 +568,14 @@ async function loadAllTerritories(): Promise<Territory[]> {
     }));
   } catch (err: any) {
     console.error('[DB] loadAllTerritories error:', err.message);
-    return [];
+    return localStore.getAllTerritories();
   }
 }
 
-// In-memory territories cache (loaded from DB on startup)
-let territoriesCache = new Map<string, Territory>();
-
-// Load territories from DB on startup
+// Load territories from DB / local store on startup
 loadAllTerritories().then((territories) => {
   territories.forEach((t) => territoriesCache.set(t.id, t));
-  console.log(`✅ [Database] Loaded ${territories.length} existing territories from DB.`);
+  console.log(`✅ [Database] Loaded ${territories.length} existing territories into cache.`);
 });
 
 // ─── Run + territory processing (shared by Socket.IO and REST /api/runs) ─────
@@ -554,26 +639,36 @@ async function recordRun(payload: RunStopPayload): Promise<any> {
     await progression.onActivity(payload.userId, runId, verification.status, payload.distanceMeters);
   }
 
-  // Auto-create a feed post for this run
+  // Auto-create a feed post for this run and award 50 Arena Coins
   if (runId && payload.distanceMeters > 0) {
-    try {
-      const km = (payload.distanceMeters / 1000).toFixed(2);
-      const act = payload.activityType || 'run';
-      await pool.query(
-        `INSERT INTO posts (user_id, content, post_type, related_id)
-         VALUES ($1, $2, $3, $4)`,
-        [
-          payload.userId,
-          `Completed a new ${act} session covering ${km} km!`,
-          'run',
-          runId
-        ]
-      );
-      // Award 50 Arena Coins
-      await pool.query('UPDATE users SET coins = coins + 50 WHERE id = $1', [payload.userId]);
+    const km = (payload.distanceMeters / 1000).toFixed(2);
+    const act = payload.activityType || 'run';
+    const content = `Completed a new ${act} session covering ${km} km!`;
+    if (isDbConnected) {
+      try {
+        await pool.query(
+          `INSERT INTO posts (user_id, content, post_type, related_id)
+           VALUES ($1, $2, $3, $4)`,
+          [payload.userId, content, 'run', runId]
+        );
+        await pool.query('UPDATE users SET coins = COALESCE(coins, 0) + 50 WHERE id = $1', [payload.userId]);
+        io.emit('feed:updated');
+      } catch (err: any) {
+        console.error('[DB] Failed to auto-generate run feed post:', err.message);
+      }
+    } else {
+      const lu = localStore.getUserById(payload.userId);
+      localStore.addPost({
+        user_id: payload.userId,
+        display_name: lu?.display_name,
+        character_type: lu?.character_type,
+        color: lu?.color,
+        content,
+        post_type: 'run',
+        related_id: String(runId),
+      });
+      localStore.upsertUser(payload.userId, { coins: (lu?.coins ?? 100) + 50 });
       io.emit('feed:updated');
-    } catch (err: any) {
-      console.error('[DB] Failed to auto-generate run feed post:', err.message);
     }
   }
 
@@ -644,14 +739,21 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
 
   let ownerName = 'Runner';
   let ownerAvatar = '';
-  try {
-    const userRes = await pool.query('SELECT display_name, avatar_url FROM users WHERE id = $1', [payload.userId]);
-    if (userRes.rows[0]) {
-      ownerName = userRes.rows[0].display_name || 'Runner';
-      ownerAvatar = userRes.rows[0].avatar_url || '';
+  const localOwner = localStore.getUserById(payload.userId);
+  if (localOwner) {
+    ownerName = localOwner.display_name || 'Runner';
+    ownerAvatar = localOwner.avatar_url || '';
+  }
+  if (isDbConnected) {
+    try {
+      const userRes = await pool.query('SELECT display_name, avatar_url FROM users WHERE id = $1', [payload.userId]);
+      if (userRes.rows[0]) {
+        ownerName = userRes.rows[0].display_name || ownerName;
+        ownerAvatar = userRes.rows[0].avatar_url || ownerAvatar;
+      }
+    } catch (err) {
+      console.error('[DB] Failed to fetch owner info for territory:', err);
     }
-  } catch (err) {
-    console.error('[DB] Failed to fetch owner info for territory:', err);
   }
 
   const newTerritory: Territory = {
@@ -681,7 +783,10 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
 
   // ⚔️ Territory Battle Engine — check for overlaps with other players' territories
   const newBBox = getBBox(newTerritory.polygonCoordinates);
-  const attackerDistance = await getPlayerTotalDistance(payload.userId);
+  const attackerBaseDistance = await getPlayerTotalDistance(payload.userId);
+  const attackerBoostExp = activeBoosts.get(payload.userId) || 0;
+  const attackerBoostActive = attackerBoostExp > Date.now();
+  const attackerEffectiveDistance = attackerBoostActive ? attackerBaseDistance * 2 : attackerBaseDistance;
 
   for (const existing of Array.from(territoriesCache.values())) {
     // Skip own territories
@@ -691,24 +796,30 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
     if (!bboxOverlaps(newBBox, existingBBox)) continue;
 
     // ⚔️ Conflict detected!
-    const defenderDistance = await getPlayerTotalDistance(existing.userId);
-    const attackerWins = attackerDistance >= defenderDistance;
+    const defenderBaseDistance = await getPlayerTotalDistance(existing.userId);
+    const defenderBoostExp = activeBoosts.get(existing.userId) || 0;
+    const defenderEffectiveDistance = defenderBoostExp > Date.now() ? defenderBaseDistance * 2 : defenderBaseDistance;
+    const attackerWins = attackerEffectiveDistance >= defenderEffectiveDistance;
 
     const winner = attackerWins ? payload.userId : existing.userId;
     const loser  = attackerWins ? existing.userId : payload.userId;
     const stolenTerritoryId = attackerWins ? existing.id : newTerritory.id;
 
-    console.log(`[Battle] ⚔️ Conflict! Attacker ${payload.userId} (${attackerDistance}m) vs Defender ${existing.userId} (${defenderDistance}m) → Winner: ${winner}`);
+    console.log(`[Battle] ⚔️ Conflict! Attacker ${payload.userId} (${attackerEffectiveDistance}m${attackerBoostActive ? ' [2x BOOST]' : ''}) vs Defender ${existing.userId} (${defenderEffectiveDistance}m) → Winner: ${winner}`);
 
     // Keep the battle and the inputs that decided it (for history and disputes).
-    const battleId = await gameplayRecords.battle({
-      attacker: snapshot(newTerritory, runId),
-      defender: snapshot(existing),
-      attackerValue: attackerDistance,
-      defenderValue: defenderDistance,
-      attackerWins,
-    });
-    await progression.onBattle({ battleId, winnerId: winner, loserId: loser, attackerWon: attackerWins });
+    const battleId = isDbConnected
+      ? await gameplayRecords.battle({
+          attacker: snapshot(newTerritory, runId),
+          defender: snapshot(existing),
+          attackerValue: attackerEffectiveDistance,
+          defenderValue: defenderEffectiveDistance,
+          attackerWins,
+        })
+      : null;
+    if (isDbConnected) {
+      await progression.onBattle({ battleId, winnerId: winner, loserId: loser, attackerWon: attackerWins });
+    }
 
     if (attackerWins) {
       // Delete loser's territory
@@ -722,35 +833,41 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
       winnerId: winner,
       loserId: loser,
       stolenTerritoryId,
-      winnerDistance: attackerWins ? attackerDistance : defenderDistance,
-      loserDistance: attackerWins ? defenderDistance : attackerDistance,
+      winnerDistance: attackerWins ? attackerEffectiveDistance : defenderEffectiveDistance,
+      loserDistance: attackerWins ? defenderEffectiveDistance : attackerEffectiveDistance,
     };
     io.emit('conflict:resolved', conflictPayload);
 
-    // Send targeted 'territory:stolen' to loser's socket
-    const loserSocketId = userToSocket.get(loser);
-    if (loserSocketId) {
-      const loserPlayer = livePlayers.get(winner);
-      io.to(loserSocketId).emit('territory:stolen', {
-        byPlayerName: loserPlayer?.displayName ?? 'Another runner',
-        byPlayerColor: loserPlayer?.color ?? '#FF4D4D',
+    // Only emit territory:stolen and send capture notification if the defender actually lost their territory!
+    if (attackerWins) {
+      const winnerPlayer = livePlayers.get(winner);
+      const winnerName = winnerPlayer?.displayName ?? ownerName ?? 'Another runner';
+      const winnerColor = winnerPlayer?.color ?? payload.color ?? '#FF4D4D';
+
+      io.to(userRoom(loser)).emit('territory:stolen', {
+        byPlayerName: winnerName,
+        byPlayerColor: winnerColor,
+        area: existing.areaSquareMeters,
       });
-    }
 
-    // Send push notification to loser
-    const loserTokenRes = await pool.query('SELECT expo_push_token FROM users WHERE id = $1', [loser]);
-    const loserPushToken = loserTokenRes.rows[0]?.expo_push_token;
-    const winnerPlayer = livePlayers.get(winner);
-    if (loserPushToken) {
-      await sendPushNotification(
-        loserPushToken,
-        '⚔️ Territory Captured!',
-        `${winnerPlayer?.displayName ?? 'A runner'} just captured your territory! Strike back!`
-      );
-    }
-
-    // If attacker loses, don't save the new territory
-    if (!attackerWins) {
+      let loserPushToken = pushTokens.get(loser);
+      if (!loserPushToken && isDbConnected) {
+        try {
+          const loserTokenRes = await pool.query('SELECT expo_push_token FROM users WHERE id = $1', [loser]);
+          loserPushToken = loserTokenRes.rows[0]?.expo_push_token;
+        } catch (pushDbErr: any) {
+          console.warn('[Push] Failed to load loser push token:', pushDbErr.message);
+        }
+      }
+      if (loserPushToken) {
+        await sendPushNotification(
+          loserPushToken,
+          '⚔️ Territory Captured!',
+          `${winnerName} just captured your territory! Strike back!`
+        );
+      }
+    } else {
+      // Attacker lost — notify caller cleanly and abort claim
       io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
       reply('claim:lost', { reason: 'A stronger runner already holds this ground.' });
       return 'lost';
@@ -759,34 +876,45 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
 
   // Save to DB
   await saveTerritory(newTerritory, runId);
-  await gameplayRecords.capture({
-    territoryId: newTerritory.id,
-    event: 'claimed',
-    ownerId: newTerritory.userId,
-    runId,
-    area: newTerritory.areaSquareMeters,
-    activityType: newTerritory.activityType || 'run',
-  });
-  await progression.onZoneClaimed(newTerritory.userId, newTerritory.id, runId);
+  if (isDbConnected) {
+    await gameplayRecords.capture({
+      territoryId: newTerritory.id,
+      event: 'claimed',
+      ownerId: newTerritory.userId,
+      runId,
+      area: newTerritory.areaSquareMeters,
+      activityType: newTerritory.activityType || 'run',
+    });
+    await progression.onZoneClaimed(newTerritory.userId, newTerritory.id, runId);
+  }
 
-  // Auto-create a feed post for this claim
-  try {
-    await pool.query(
-      `INSERT INTO posts (user_id, content, post_type, related_id, created_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [
-        payload.userId,
-        `Claimed a new territory of ${payload.areaSquareMeters.toFixed(0)} sqm!`,
-        'territory',
-        newTerritory.id,
-        newTerritory.claimedAt
-      ]
-    );
-    // Award 10 Arena Coins
-    await pool.query('UPDATE users SET coins = coins + 10 WHERE id = $1', [payload.userId]);
+  // Auto-create a feed post for this claim and award 10 Arena Coins
+  const claimPostContent = `Claimed a new territory of ${payload.areaSquareMeters.toFixed(0)} sqm!`;
+  if (isDbConnected) {
+    try {
+      await pool.query(
+        `INSERT INTO posts (user_id, content, post_type, related_id, created_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [payload.userId, claimPostContent, 'territory', newTerritory.id, newTerritory.claimedAt]
+      );
+      await pool.query('UPDATE users SET coins = COALESCE(coins, 0) + 10 WHERE id = $1', [payload.userId]);
+      io.emit('feed:updated');
+    } catch (err: any) {
+      console.error('[DB] Failed to auto-generate territory post:', err.message);
+    }
+  } else {
+    const lu = localStore.getUserById(payload.userId);
+    localStore.addPost({
+      user_id: payload.userId,
+      display_name: ownerName,
+      character_type: lu?.character_type,
+      color: payload.color,
+      content: claimPostContent,
+      post_type: 'territory',
+      related_id: newTerritory.id,
+    });
+    localStore.upsertUser(payload.userId, { coins: (lu?.coins ?? 100) + 10 });
     io.emit('feed:updated');
-  } catch (err: any) {
-    console.error('[DB] Failed to auto-generate territory post:', err.message);
   }
 
   // Update in-memory cache
@@ -800,17 +928,40 @@ async function processTerritoryClaim(payload: ClaimPayload, reply: ClaimReply, r
 
 // --- Socket.io Events ---
 
-io.on('connection', async (socket: Socket) => {
-  // Identity comes ONLY from the verified handshake token. Unauthenticated
-  // sockets may watch live state but cannot write anything.
-  let authedUserId = socketUserId(socket.handshake.auth);
-  if (authedUserId) {
-    const status = await accountStatus.get(authedUserId).catch(() => null);
-    if (status && status !== 'active') {
-      socket.emit('auth:error', { event: 'connect', error: accountBlockedMessage(status), code: 'ACCOUNT_' + status.toUpperCase() });
-      authedUserId = null;
+// Identity comes ONLY from the verified handshake token, checked here, before the
+// client is told it is connected: the app sends playerJoin the moment it connects,
+// so every event handler must already be registered by then (no await in 'connection').
+io.use((socket, next) => {
+  socketSession(socket.handshake.auth).then(
+    (session) => {
+      socket.data.session = session;
+      next();
+    },
+    () => {
+      socket.data.session = { userId: null };
+      next();
     }
+  );
+});
+
+io.on('connection', async (socket: Socket) => {
+  // Unauthenticated sockets may watch live state but cannot write anything.
+  // Deleted accounts, revoked sessions and suspended or banned accounts connect as spectators.
+  const session: Awaited<ReturnType<typeof socketSession>> = socket.data.session || { userId: null };
+  let authedUserId = session.userId;
+  if (session.rejected) {
+    socket.emit('auth:error', { event: 'connect', error: session.rejected.error, code: session.rejected.code });
   }
+  if (authedUserId) socket.join(userRoom(authedUserId));
+  // Flood control: a client sends about one location update per second; allow bursts, drop the excess.
+  let eventWindowStart = Date.now();
+  let eventCount = 0;
+  socket.use((_packet, next) => {
+    const now = Date.now();
+    if (now - eventWindowStart >= 10_000) { eventWindowStart = now; eventCount = 0; }
+    if (++eventCount > SOCKET_EVENTS_PER_10S) return; // dropped silently
+    next();
+  });
   console.log(`[Socket.io] Client connected: ${socket.id} (${authedUserId ? 'authenticated' : 'spectator'})`);
 
   const requireSocketUser = (event: string, payload: any): boolean => {
@@ -828,21 +979,24 @@ io.on('connection', async (socket: Socket) => {
 
   socket.on('playerJoin', async (payload: PlayerJoinPayload) => {
     if (!requireSocketUser('playerJoin', payload)) return;
-    console.log(`[Socket.io] Player joined: ${payload.displayName} (${payload.userId})`);
-
-    // Persist user to DB
-    await upsertUser(payload.userId, {
-      display_name: payload.displayName,
-      character_type: payload.characterType,
-      color: payload.color,
-    });
+    // The profile is changed through /api/profile/update (validated, moderated). Joining only
+    // creates a missing row; it never overwrites the stored name, class or colour, so a stale
+    // or modified client cannot undo a moderator's name reset or bypass length checks.
+    const offered = cleanJoinProfile(payload);
+    let profile = offered;
+    try {
+      profile = (await ensureUserProfile(payload.userId, offered)) || offered;
+    } catch (err: any) {
+      console.error('[Socket.io] playerJoin profile lookup failed:', err.message);
+    }
+    console.log(`[Socket.io] Player joined (${payload.userId})`);
 
     const existing = livePlayers.get(payload.userId);
     const newState: LivePlayerState = {
       userId: payload.userId,
-      displayName: payload.displayName,
-      characterType: payload.characterType,
-      color: payload.color,
+      displayName: profile.displayName,
+      characterType: profile.characterType as LivePlayerState['characterType'],
+      color: profile.color,
       currentPosition: existing?.currentPosition ?? { latitude: 0, longitude: 0, timestamp: Date.now() },
       currentSpeedKmh: existing?.currentSpeedKmh ?? 0,
       isRunning: existing?.isRunning ?? false,
@@ -859,7 +1013,7 @@ io.on('connection', async (socket: Socket) => {
   // Register push token
   socket.on('registerPushToken', (payload: { userId: string; token: string }) => {
     if (!requireSocketUser('registerPushToken', payload)) return;
-    if (payload.userId && payload.token) {
+    if (payload.userId && typeof payload.token === 'string' && Expo.isExpoPushToken(payload.token)) {
       pushTokens.set(payload.userId, payload.token);
       console.log(`[Push] Token registered for user ${payload.userId}`);
     }
@@ -867,6 +1021,7 @@ io.on('connection', async (socket: Socket) => {
 
   socket.on('locationUpdate', async (payload: LocationUpdatePayload) => {
     if (!requireSocketUser('locationUpdate', payload)) return;
+    if (!isValidLocationPayload(payload)) return;
     const player = livePlayers.get(payload.userId);
     if (player) {
       player.currentPosition = payload.point;
@@ -937,11 +1092,39 @@ io.on('connection', async (socket: Socket) => {
 
   socket.on('runStop', async (payload: RunStopPayload) => {
     if (!requireSocketUser('runStop', payload)) return;
+    const pts = sanitizeRoute(payload?.routePoints);
+    if (pts.length >= 2) {
+      const key = `${payload.userId}:${pts[0].timestamp}:${pts.length}`;
+      if (recentSocketRunKeys.has(key)) {
+        console.log(`[Socket.io] Duplicate runStop ignored for ${payload.userId}`);
+        return;
+      }
+      recentSocketRunKeys.set(key, Date.now());
+      if (recentSocketRunKeys.size > 5000) {
+        const cutoff = Date.now() - 24 * 3600 * 1000;
+        for (const [k, ts] of recentSocketRunKeys) if (ts < cutoff) recentSocketRunKeys.delete(k);
+      }
+    }
     await recordRun(payload);
   });
 
   socket.on('territoryClaim', async (payload: ClaimPayload) => {
     if (!requireSocketUser('territoryClaim', payload)) return;
+    const pts = sanitizeRoute(payload?.polygonCoordinates);
+    const sid = payload?.runSessionId ? String(payload.runSessionId) : (pts[0] ? `${pts[0].timestamp}:${pts.length}` : '');
+    if (sid) {
+      const key = `${payload.userId}:${sid}`;
+      if (recentSocketClaimKeys.has(key)) {
+        console.log(`[Socket.io] Duplicate territoryClaim ignored for ${payload.userId}`);
+        socket.emit('claim:rejected', { reason: 'Territory already claimed for this session.' });
+        return;
+      }
+      recentSocketClaimKeys.set(key, Date.now());
+      if (recentSocketClaimKeys.size > 5000) {
+        const cutoff = Date.now() - 24 * 3600 * 1000;
+        for (const [k, ts] of recentSocketClaimKeys) if (ts < cutoff) recentSocketClaimKeys.delete(k);
+      }
+    }
     await processTerritoryClaim(payload, (event, data) => socket.emit(event, data));
   });
 
@@ -987,12 +1170,45 @@ registerMeRoutes(app, { pool, requireAuth, runSummaryRow });
 // Individual admin accounts with roles; see src/admin/. Each route below names
 // the permission it needs, checked against the role stored in the database.
 const accountStatus = createAccountStatusCache(pool, () => isDbConnected);
-setAccountStatusLookup(accountStatus.get);
+setAccountStateLookup(accountStatus.getState);
 const adminGuard = createAdminGuard(pool);
+
+/** Drops every in-memory trace of a deleted account: caches, live play, zones, push token, offline mirror. */
+function forgetDeletedAccount(userId: string) {
+  disconnectAccount(userId);
+  accountStatus.invalidate(userId);
+  pushTokens.delete(userId);
+  localStore.removeUser(userId);
+  let zonesChanged = false;
+  for (const [tId, t] of territoriesCache.entries()) {
+    if (t.userId === userId) {
+      territoriesCache.delete(tId);
+      zonesChanged = true;
+    }
+  }
+  if (zonesChanged) io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
+  io.emit('feed:updated');
+}
+
+// Change password, log out everywhere, delete account (Phase 9).
+registerAccountRoutes(app, {
+  pool,
+  requireAuth,
+  hit: (key, max, windowMs) => rateLimiter.hit('account:' + key, max, windowMs),
+  storageBucket: STORAGE_BUCKET,
+  onPasswordChanged: (userId, hash) => localStore.setPasswordHash(userId, hash),
+  onSessionsEnded: (userId) => {
+    accountStatus.invalidate(userId);
+    disconnectAccount(userId);
+  },
+  onAccountDeleted: forgetDeletedAccount,
+});
 const can = adminGuard.requirePermission;
 
 /** Disconnects a suspended, banned or deleted account from live play. */
 function disconnectAccount(userId: string) {
+  // Every live connection of the account, including ones that have not sent playerJoin yet.
+  io.in(userRoom(userId)).disconnectSockets(true);
   const sid = userToSocket.get(userId);
   if (sid) io.sockets.sockets.get(sid)?.disconnect(true);
   userToSocket.delete(userId);
@@ -1133,7 +1349,7 @@ app.post('/api/posts', requireAuth, async (req, res) => {
     io.emit('feed:updated');
     res.status(201).json(result.rows[0]);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1159,7 +1375,7 @@ app.delete('/api/posts/:id', requireAuth, async (req, res) => {
     io.emit('feed:updated');
     res.json({ message: 'Post deleted successfully', id: postId });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1203,7 +1419,7 @@ app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
     const countRes = await pool.query('SELECT COUNT(*)::int AS count FROM likes WHERE post_id = $1', [postId]);
     res.json({ liked, likesCount: countRes.rows[0].count });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1221,7 +1437,7 @@ app.get('/api/posts/:id/comments', async (req, res) => {
     );
     res.json(result.rows);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1271,7 +1487,7 @@ app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
 
     res.status(201).json(comment);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1297,7 +1513,7 @@ app.delete('/api/comments/:id', requireAuth, async (req, res) => {
     }
     res.json({ message: 'Comment deleted successfully', id: commentId });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1379,8 +1595,9 @@ app.get('/api/profile/:userId', async (req, res) => {
   } catch (err: any) {
     console.warn('[Profile] DB query warning, falling back to local store:', err.message);
     const u = localStore.getUserById(userId) || localStore.upsertUser(userId, { display_name: 'Runner', character_type: 'scout', color: '#00BFFF' });
-    const userZones = Array.from(territoriesCache.values()).filter(t => t.userId === userId).length;
-    const stats = localStore.getUserStats(userId, userZones);
+    const userTerritories = Array.from(territoriesCache.values()).filter(t => t.userId === userId);
+    const totalTerritory = userTerritories.reduce((sum, t) => sum + (t.areaSquareMeters || 0), 0);
+    const stats = { ...localStore.getUserStats(userId, userTerritories.length), total_territory: totalTerritory };
     res.json({
       user: {
         id: u.id,
@@ -1390,10 +1607,10 @@ app.get('/api/profile/:userId', async (req, res) => {
         bio: u.bio || '',
         avatar_url: u.avatar_url || '',
         cover_image_url: u.cover_image_url || '',
-        coins: u.coins || 100,
+        coins: u.coins ?? 100,
         unlocked_colors: u.unlocked_colors || [],
-        selected_avatar: u.selected_avatar || 'scout',
-        unlocked_avatars: u.unlocked_avatars || ['scout']
+        selected_avatar: u.selected_avatar || null,
+        unlocked_avatars: u.unlocked_avatars || ['⚔️', '🥷', '🧙', '🏃']
       },
       stats,
       posts: localStore.getUserPosts(userId),
@@ -1409,6 +1626,12 @@ app.post('/api/followers/follow', requireAuth, async (req, res) => {
   const followingId = typeof req.body.followingId === 'string' ? req.body.followingId : '';
   if (!followingId) return res.status(400).json({ error: 'Missing followingId' });
   if (userId === followingId) return res.status(400).json({ error: 'Cannot follow yourself' });
+
+  if (!isDbConnected) {
+    if (!localStore.getUserById(followingId)) return res.status(404).json({ error: 'User not found' });
+    localStore.follow(userId, followingId);
+    return res.json({ success: true });
+  }
 
   try {
     const target = await pool.query('SELECT 1 FROM users WHERE id = $1', [followingId]);
@@ -1437,7 +1660,7 @@ app.post('/api/followers/follow', requireAuth, async (req, res) => {
     }
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1446,17 +1669,24 @@ app.post('/api/followers/unfollow', requireAuth, async (req, res) => {
   const userId = req.userId!;
   const followingId = typeof req.body.followingId === 'string' ? req.body.followingId : '';
   if (!followingId) return res.status(400).json({ error: 'Missing followingId' });
+  if (!isDbConnected) {
+    localStore.unfollow(userId, followingId);
+    return res.json({ success: true });
+  }
   try {
     await pool.query(`DELETE FROM followers WHERE follower_id = $1 AND following_id = $2`, [userId, followingId]);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
 // Followers API: Get Followers & Following
 app.get('/api/followers/:userId', async (req, res) => {
   const { userId } = req.params;
+  if (!isDbConnected) {
+    return res.json({ followers: localStore.getFollowers(userId), following: localStore.getFollowing(userId) });
+  }
   try {
     const followersRes = await pool.query(
       `SELECT u.id, u.display_name, u.avatar_url, u.character_type, u.color, u.bio
@@ -1468,7 +1698,7 @@ app.get('/api/followers/:userId', async (req, res) => {
     );
     res.json({ followers: followersRes.rows, following: followingRes.rows });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1479,28 +1709,39 @@ app.post('/api/shop/unlock-color', requireAuth, async (req, res) => {
   if (!color || typeof color !== 'string' || !/^#[0-9a-fA-F]{3,8}$/.test(color)) {
     return res.status(400).json({ error: 'Missing userId or color' });
   }
-  try {
-    const userRes = await pool.query('SELECT coins, unlocked_colors FROM users WHERE id = $1', [userId]);
-    if (userRes.rowCount === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    const { coins, unlocked_colors } = userRes.rows[0];
-    const cost = 200;
-    if ((coins || 0) < cost) {
-      return res.status(400).json({ error: 'Insufficient Arena Coins' });
-    }
-    const currentColors = unlocked_colors || [];
-    if (currentColors.includes(color)) {
-      return res.status(400).json({ error: 'Color already unlocked' });
-    }
+  const cost = 200;
+  if (!isDbConnected) {
+    const u = localStore.getUserById(userId);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    const coins = u.coins ?? 100;
+    const currentColors = u.unlocked_colors || [];
+    if (currentColors.includes(color)) return res.status(400).json({ error: 'Color already unlocked' });
+    if (coins < cost) return res.status(400).json({ error: 'Insufficient Arena Coins' });
     const newColors = [...currentColors, color];
-    await pool.query(
-      'UPDATE users SET coins = coins - $1, unlocked_colors = $2 WHERE id = $3',
-      [cost, newColors, userId]
+    localStore.upsertUser(userId, { coins: coins - cost, unlocked_colors: newColors });
+    return res.json({ success: true, coins: coins - cost, unlockedColors: newColors });
+  }
+  try {
+    const upd = await pool.query(
+      `UPDATE users
+          SET coins = COALESCE(coins, 0) - $1,
+              unlocked_colors = array_append(COALESCE(unlocked_colors, ARRAY[]::text[]), $2)
+        WHERE id = $3
+          AND COALESCE(coins, 0) >= $1
+          AND NOT ($2 = ANY(COALESCE(unlocked_colors, ARRAY[]::text[])))
+        RETURNING coins, unlocked_colors`,
+      [cost, color, userId]
     );
-    res.json({ success: true, coins: coins - cost, unlockedColors: newColors });
+    if (upd.rowCount && upd.rowCount > 0) {
+      return res.json({ success: true, coins: upd.rows[0].coins, unlockedColors: upd.rows[0].unlocked_colors });
+    }
+    const userRes = await pool.query('SELECT coins, unlocked_colors FROM users WHERE id = $1', [userId]);
+    if (userRes.rowCount === 0) return res.status(404).json({ error: 'User not found' });
+    const currentColors: string[] = userRes.rows[0].unlocked_colors || [];
+    if (currentColors.includes(color)) return res.status(400).json({ error: 'Color already unlocked' });
+    return res.status(400).json({ error: 'Insufficient Arena Coins' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1527,6 +1768,23 @@ const PREMIUM_AVATARS: { avatar: string; name: string; cost: number }[] = [
 // Check and grant milestone avatars automatically
 app.post('/api/shop/check-milestones', requireAuth, async (req, res) => {
   const userId = req.userId!;
+  if (!isDbConnected) {
+    const u = localStore.getUserById(userId);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    const totalKm = localStore.getUserStats(userId).total_distance / 1000;
+    const currentUnlocked: string[] = [...(u.unlocked_avatars || ['⚔️', '🥷', '🧙', '🏃'])];
+    const newlyUnlocked: string[] = [];
+    for (const milestone of MILESTONE_AVATARS) {
+      if (totalKm >= milestone.requiredKm && !currentUnlocked.includes(milestone.avatar)) {
+        currentUnlocked.push(milestone.avatar);
+        newlyUnlocked.push(milestone.avatar);
+      }
+    }
+    if (newlyUnlocked.length > 0) {
+      localStore.upsertUser(userId, { unlocked_avatars: currentUnlocked });
+    }
+    return res.json({ newlyUnlocked, unlockedAvatars: currentUnlocked, totalKm });
+  }
   try {
     const userRes = await pool.query(
       'SELECT unlocked_avatars FROM users WHERE id = $1',
@@ -1558,7 +1816,7 @@ app.post('/api/shop/check-milestones', requireAuth, async (req, res) => {
 
     res.json({ newlyUnlocked, unlockedAvatars: currentUnlocked, totalKm });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1571,31 +1829,53 @@ app.post('/api/shop/unlock-avatar', requireAuth, async (req, res) => {
   const premiumAvatar = PREMIUM_AVATARS.find(a => a.avatar === avatar);
   if (!premiumAvatar) return res.status(400).json({ error: 'Invalid premium avatar' });
 
+  if (!isDbConnected) {
+    const u = localStore.getUserById(userId);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    const coins = u.coins ?? 100;
+    const currentUnlocked: string[] = u.unlocked_avatars || ['⚔️', '🥷', '🧙', '🏃'];
+    if (currentUnlocked.includes(avatar)) return res.status(400).json({ error: 'Avatar already unlocked' });
+    if (coins < premiumAvatar.cost) {
+      return res.status(400).json({ error: `Insufficient Arena Coins. Need ${premiumAvatar.cost} coins.` });
+    }
+    const newUnlocked = [...currentUnlocked, avatar];
+    localStore.upsertUser(userId, { coins: coins - premiumAvatar.cost, unlocked_avatars: newUnlocked });
+    return res.json({ success: true, avatar, remainingCoins: coins - premiumAvatar.cost, unlockedAvatars: newUnlocked });
+  }
+
   try {
+    const upd = await pool.query(
+      `UPDATE users
+          SET coins = COALESCE(coins, 0) - $1,
+              unlocked_avatars = array_append(COALESCE(unlocked_avatars, ARRAY[]::text[]), $2)
+        WHERE id = $3
+          AND COALESCE(coins, 0) >= $1
+          AND NOT ($2 = ANY(COALESCE(unlocked_avatars, ARRAY[]::text[])))
+        RETURNING coins, unlocked_avatars`,
+      [premiumAvatar.cost, avatar, userId]
+    );
+    if (upd.rowCount && upd.rowCount > 0) {
+      return res.json({
+        success: true,
+        avatar,
+        remainingCoins: upd.rows[0].coins,
+        unlockedAvatars: upd.rows[0].unlocked_avatars,
+      });
+    }
+
     const userRes = await pool.query(
       'SELECT coins, unlocked_avatars FROM users WHERE id = $1',
       [userId]
     );
     if (!userRes.rowCount) return res.status(404).json({ error: 'User not found' });
 
-    const { coins, unlocked_avatars } = userRes.rows[0];
-    const currentUnlocked: string[] = unlocked_avatars || [];
-
+    const currentUnlocked: string[] = userRes.rows[0].unlocked_avatars || [];
     if (currentUnlocked.includes(avatar)) {
       return res.status(400).json({ error: 'Avatar already unlocked' });
     }
-    if ((coins || 0) < premiumAvatar.cost) {
-      return res.status(400).json({ error: `Insufficient Arena Coins. Need ${premiumAvatar.cost} coins.` });
-    }
-
-    const newUnlocked = [...currentUnlocked, avatar];
-    await pool.query(
-      'UPDATE users SET coins = coins - $1, unlocked_avatars = $2 WHERE id = $3',
-      [premiumAvatar.cost, newUnlocked, userId]
-    );
-    res.json({ success: true, avatar, remainingCoins: (coins || 0) - premiumAvatar.cost, unlockedAvatars: newUnlocked });
+    return res.status(400).json({ error: `Insufficient Arena Coins. Need ${premiumAvatar.cost} coins.` });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1604,6 +1884,17 @@ app.post('/api/shop/set-avatar', requireAuth, async (req, res) => {
   const userId = req.userId!;
   const { avatar } = req.body;
   if (!avatar) return res.status(400).json({ error: 'Missing avatar' });
+
+  if (!isDbConnected) {
+    const u = localStore.getUserById(userId);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    const currentUnlocked: string[] = u.unlocked_avatars || ['⚔️', '🥷', '🧙', '🏃'];
+    if (!currentUnlocked.includes(avatar)) {
+      return res.status(403).json({ error: 'Avatar not unlocked yet' });
+    }
+    localStore.upsertUser(userId, { selected_avatar: avatar });
+    return res.json({ success: true, selectedAvatar: avatar });
+  }
 
   try {
     const userRes = await pool.query(
@@ -1620,7 +1911,7 @@ app.post('/api/shop/set-avatar', requireAuth, async (req, res) => {
     await pool.query('UPDATE users SET selected_avatar = $1 WHERE id = $2', [avatar, userId]);
     res.json({ success: true, selectedAvatar: avatar });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1676,35 +1967,56 @@ app.get('/api/community/nearby', async (req, res) => {
     }
 
     if (recommended.length === 0) {
-      const topRunners = await pool.query(
-        `SELECT id AS "userId", display_name AS "displayName", avatar_url AS "avatarUrl", character_type AS "characterType", color, bio
-         FROM users
-         WHERE id != $1
-         LIMIT 5`,
-        [userId]
-      );
-      recommended = topRunners.rows.map(row => ({
-        ...row,
-        avatarUrl: row.avatarUrl || '',
-        characterType: row.characterType || 'scout',
-        color: row.color || '#00BFFF',
-        distanceKm: null
-      }));
+      if (isDbConnected) {
+        const topRunners = await pool.query(
+          `SELECT id AS "userId", display_name AS "displayName", avatar_url AS "avatarUrl", character_type AS "characterType", color, bio
+           FROM users
+           WHERE id != $1
+           LIMIT 5`,
+          [userId]
+        );
+        recommended = topRunners.rows.map(row => ({
+          ...row,
+          avatarUrl: row.avatarUrl || '',
+          characterType: row.characterType || 'scout',
+          color: row.color || '#00BFFF',
+          distanceKm: null
+        }));
+      } else {
+        recommended = localStore.getAllUsers()
+          .filter(u => u.id !== userId)
+          .slice(0, 5)
+          .map(u => ({
+            userId: u.id,
+            displayName: u.display_name || 'Runner',
+            avatarUrl: u.avatar_url || '',
+            characterType: u.character_type || 'scout',
+            color: u.color || '#00BFFF',
+            bio: u.bio || '',
+            distanceKm: null
+          }));
+      }
     }
 
     res.json(recommended);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
 // Fetch announcements list
 app.get('/api/announcements', async (req, res) => {
+  if (!isDbConnected) {
+    const anns = localStore.getFeed().filter(p => p.post_type === 'announcement').map(p => ({
+      id: p.id, title: p.title, body: p.content, created_by: p.user_id, created_at: p.created_at
+    }));
+    return res.json(anns);
+  }
   try {
     const result = await pool.query('SELECT * FROM announcements ORDER BY created_at DESC');
     res.json(result.rows);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1725,7 +2037,7 @@ app.post('/api/admin/announcements', can('announcements.manage'), async (req, re
     await writeAudit(pool, req, { action: 'announcement.create', targetType: 'announcement', targetId: String(result.rows[0].id), details: { title } });
     res.status(201).json(result.rows[0]);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -1803,12 +2115,24 @@ app.get('/leaderboard', optionalAuth, async (req, res) => {
   }
 
   // Resilient fallback to localStore + territoriesCache
-  const users = localStore.getAllUsers();
+  const allowedActivities = ['all', 'run', 'walk', 'cycle'];
+  const activity = allowedActivities.includes(req.query.activity as string)
+    ? (req.query.activity as string)
+    : 'all';
+  const followingIds = friendsOnly && req.userId
+    ? new Set([req.userId, ...localStore.getFollowing(req.userId).map((u: any) => u.id)])
+    : null;
+  const users = localStore.getAllUsers().filter(u => !followingIds || followingIds.has(u.id));
   const territories = Array.from(territoriesCache.values());
   const rows = users.map(u => {
-    const userTerritories = territories.filter(t => t.userId === u.id);
-    const stats = localStore.getUserStats(u.id, userTerritories.length);
+    const userTerritories = territories.filter(
+      t => t.userId === u.id && (activity === 'all' || (t.activityType || 'run') === activity)
+    );
+    const userRuns = localStore.getUserRuns(u.id).filter(
+      r => activity === 'all' || (r.activity_type || 'run') === activity
+    );
     const totalArea = userTerritories.reduce((sum, t) => sum + (t.areaSquareMeters || 0), 0);
+    const totalDistance = userRuns.reduce((sum, r) => sum + (r.distance_meters || 0), 0);
     return {
       id: u.id,
       display_name: u.display_name || 'Runner',
@@ -1816,8 +2140,8 @@ app.get('/leaderboard', optionalAuth, async (req, res) => {
       color: u.color || '#00BFFF',
       total_territory: totalArea,
       total_zones: userTerritories.length,
-      total_runs: stats.total_runs,
-      total_distance: stats.total_distance
+      total_runs: userRuns.length,
+      total_distance: totalDistance
     };
   });
 
@@ -1828,7 +2152,7 @@ app.get('/leaderboard', optionalAuth, async (req, res) => {
     return b.total_territory - a.total_territory;
   });
 
-  res.json(rows.slice(0, 20));
+  res.json(rows.slice(0, friendsOnly ? 100 : 20));
 });
 
 // REST: Get a single player profile stats
@@ -2074,6 +2398,20 @@ app.get('/runs/details/:runId', optionalAuth, async (req, res) => {
   try {
     const { runId } = req.params;
     if (!/^\d+$/.test(runId)) return res.status(404).json({ error: 'Run not found' });
+    if (!isDbConnected) {
+      const numericId = Number(runId);
+      const localRun = localStore.getAllUsers()
+        .flatMap(u => localStore.getUserRuns(u.id))
+        .find(r => r.id === numericId);
+      if (!localRun) return res.status(404).json({ error: 'Run not found' });
+      const isOwner = !!req.userId && req.userId === localRun.user_id;
+      return res.json({
+        ...runSummaryRow(localRun),
+        user_id: localRun.user_id,
+        route_points: isOwner ? localRun.route_points : [],
+        route_visible: isOwner,
+      });
+    }
     const result = await pool.query(`
       SELECT id, user_id, route_points, distance_meters, activity_type, created_at
       FROM runs
@@ -2095,6 +2433,32 @@ app.get('/runs/details/:runId', optionalAuth, async (req, res) => {
 // followers). Nothing here is client-side or fabricated.
 app.get('/api/profile/:userId/achievements', async (req, res) => {
   const { userId } = req.params;
+  const buildDefs = (runCount: number, totalMeters: number, maxMeters: number, zoneCount: number, postCount: number, followerCount: number) => {
+    const totalKm = totalMeters / 1000;
+    const defs = [
+      { id: 'first_run', icon: '👟', title: 'First Steps', description: 'Complete your first activity', progress: runCount, target: 1 },
+      { id: 'runs_10', icon: '🔟', title: 'Regular', description: 'Complete 10 activities', progress: runCount, target: 10 },
+      { id: 'km_10', icon: '🛣️', title: '10K Club', description: 'Cover 10 km in total', progress: +totalKm.toFixed(2), target: 10 },
+      { id: 'km_100', icon: '🏔️', title: 'Centurion', description: 'Cover 100 km in total', progress: +totalKm.toFixed(2), target: 100 },
+      { id: 'long_5k', icon: '🔥', title: 'Long Haul', description: 'Cover 5 km in a single activity', progress: +(maxMeters / 1000).toFixed(2), target: 5 },
+      { id: 'first_zone', icon: '🚩', title: 'Flag Planter', description: 'Hold your first territory', progress: zoneCount, target: 1 },
+      { id: 'zones_10', icon: '🏰', title: 'Warlord', description: 'Hold 10 territories at once', progress: zoneCount, target: 10 },
+      { id: 'first_post', icon: '📣', title: 'Voice of the Arena', description: 'Publish your first post', progress: postCount, target: 1 },
+      { id: 'followers_10', icon: '⭐', title: 'Rising Star', description: 'Reach 10 followers', progress: followerCount, target: 10 },
+    ];
+    return defs.map(d => ({ ...d, earned: d.progress >= d.target }));
+  };
+
+  if (!isDbConnected) {
+    const runs = localStore.getUserRuns(userId);
+    const totalMeters = runs.reduce((s, r) => s + (r.distance_meters || 0), 0);
+    const maxMeters = runs.reduce((m, r) => Math.max(m, r.distance_meters || 0), 0);
+    const zoneCount = Array.from(territoriesCache.values()).filter(t => t.userId === userId).length;
+    const postCount = localStore.getUserPosts(userId).filter((p: any) => p.post_type === 'user').length;
+    const followerCount = localStore.getFollowers(userId).length;
+    return res.json(buildDefs(runs.length, totalMeters, maxMeters, zoneCount, postCount, followerCount));
+  }
+
   try {
     const [runs, zones, posts, followers, maxRun] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(distance_meters),0)::float AS d FROM runs WHERE user_id = $1`, [userId]),
@@ -2103,19 +2467,7 @@ app.get('/api/profile/:userId/achievements', async (req, res) => {
       pool.query(`SELECT COUNT(*)::int AS n FROM followers WHERE following_id = $1`, [userId]),
       pool.query(`SELECT COALESCE(MAX(distance_meters),0)::float AS m FROM runs WHERE user_id = $1`, [userId]),
     ]);
-    const totalKm = runs.rows[0].d / 1000;
-    const defs = [
-      { id: 'first_run', icon: '👟', title: 'First Steps', description: 'Complete your first activity', progress: runs.rows[0].n, target: 1 },
-      { id: 'runs_10', icon: '🔟', title: 'Regular', description: 'Complete 10 activities', progress: runs.rows[0].n, target: 10 },
-      { id: 'km_10', icon: '🛣️', title: '10K Club', description: 'Cover 10 km in total', progress: +totalKm.toFixed(2), target: 10 },
-      { id: 'km_100', icon: '🏔️', title: 'Centurion', description: 'Cover 100 km in total', progress: +totalKm.toFixed(2), target: 100 },
-      { id: 'long_5k', icon: '🔥', title: 'Long Haul', description: 'Cover 5 km in a single activity', progress: +(maxRun.rows[0].m / 1000).toFixed(2), target: 5 },
-      { id: 'first_zone', icon: '🚩', title: 'Flag Planter', description: 'Hold your first territory', progress: zones.rows[0].n, target: 1 },
-      { id: 'zones_10', icon: '🏰', title: 'Warlord', description: 'Hold 10 territories at once', progress: zones.rows[0].n, target: 10 },
-      { id: 'first_post', icon: '📣', title: 'Voice of the Arena', description: 'Publish your first post', progress: posts.rows[0].n, target: 1 },
-      { id: 'followers_10', icon: '⭐', title: 'Rising Star', description: 'Reach 10 followers', progress: followers.rows[0].n, target: 10 },
-    ];
-    res.json(defs.map(d => ({ ...d, earned: d.progress >= d.target })));
+    res.json(buildDefs(runs.rows[0].n, runs.rows[0].d, maxRun.rows[0].m, zones.rows[0].n, posts.rows[0].n, followers.rows[0].n));
   } catch (err: any) {
     console.error('[Achievements] error:', err.message);
     res.status(500).json({ error: 'Could not load achievements' });
@@ -2126,6 +2478,22 @@ app.get('/api/profile/:userId/achievements', async (req, res) => {
 app.get('/api/users/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (q.length < 2) return res.json([]);
+  if (!isDbConnected) {
+    const lower = q.toLowerCase();
+    return res.json(
+      localStore.getAllUsers()
+        .filter(u => (u.display_name || '').toLowerCase().includes(lower))
+        .slice(0, 20)
+        .map(u => ({
+          id: u.id,
+          display_name: u.display_name,
+          avatar_url: u.avatar_url || '',
+          character_type: u.character_type || 'scout',
+          color: u.color || '#00BFFF',
+          bio: u.bio || '',
+        }))
+    );
+  }
   try {
     const r = await pool.query(
       `SELECT id, display_name, avatar_url, character_type, color, bio FROM users
@@ -2155,7 +2523,7 @@ app.get('/api/admin/stats', can('dashboard.read'), async (req, res) => {
       dbConnected: pool.totalCount > 0,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2184,7 +2552,7 @@ app.delete('/api/admin/territory/:id', can('territories.manage'), async (req, re
     io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2217,7 +2585,7 @@ app.post('/api/admin/reset-grid', can('territories.reset'), async (req, res) => 
     io.emit('territoriesUpdate', []);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2238,7 +2606,7 @@ app.post('/api/admin/broadcast-push', can('push.send'), async (req, res) => {
     await writeAudit(pool, req, { action: 'push.broadcast', targetType: 'push', targetId: '*', details: { title, body, sentCount } });
     res.json({ success: true, sentCount });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2256,7 +2624,7 @@ app.post('/api/admin/push-single', can('push.send'), async (req, res) => {
     await writeAudit(pool, req, { action: 'push.single', targetType: 'push_token', targetId: tokenHash, details: { title, body } });
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2302,6 +2670,7 @@ app.delete('/api/admin/user/:id', can('users.delete'), async (req, res) => {
   if (reason.length < 3 || reason.length > 500) return res.status(400).json({ error: 'A reason of 3–500 characters is required.' });
   if (id === req.admin!.id) return res.status(403).json({ error: 'You cannot delete your own account here.', code: 'SELF_ACTION' });
   const client = await pool.connect();
+  let deletionRecordId: number | null = null;
   try {
     await client.query('BEGIN');
     const r = await client.query('SELECT id, email, display_name, admin_role FROM users WHERE id = $1 FOR UPDATE', [id]);
@@ -2314,13 +2683,14 @@ app.delete('/api/admin/user/:id', can('users.delete'), async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(403).json({ error: 'You cannot delete an account with an equal or higher role.', code: 'RANK' });
     }
-    await client.query('DELETE FROM users WHERE id = $1', [id]);
+    const removed = await removeAccountData(client, id);
+    deletionRecordId = await recordDeletion(client, { userId: id, method: 'admin', actorId: req.admin!.id, removed });
     await writeAudit(client, req, {
       action: 'user.delete',
       targetType: 'user',
       targetId: id,
       reason,
-      details: { displayName: target.display_name, email: target.email, adminRole: target.admin_role },
+      details: { displayName: target.display_name, email: target.email, adminRole: target.admin_role, removed },
     });
     await client.query('COMMIT');
   } catch (err: any) {
@@ -2330,13 +2700,10 @@ app.delete('/api/admin/user/:id', can('users.delete'), async (req, res) => {
   } finally {
     client.release();
   }
-  disconnectAccount(id);
-  accountStatus.invalidate(id);
-  for (const [tId, t] of territoriesCache.entries()) {
-    if (t.userId === id) territoriesCache.delete(tId);
-  }
-  io.emit('territoriesUpdate', Array.from(territoriesCache.values()));
-  res.json({ success: true });
+  forgetDeletedAccount(id);
+  const storage = await purgeUserStorage(id, STORAGE_BUCKET);
+  await recordStorageOutcome(pool, deletionRecordId, storage);
+  res.json({ success: true, photos: storage.status });
 });
 
 
@@ -2359,7 +2726,7 @@ app.get('/api/admin/heatmap', can('location.read'), async (req, res) => {
     });
     res.json(points);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
@@ -2411,17 +2778,14 @@ async function findUserById(id: string): Promise<any | null> {
   return localStore.getUserById(id) || null;
 }
 
-// Simple in-memory brute-force throttle for credential endpoints.
-const authAttempts = new Map<string, { count: number; resetAt: number }>();
+// Brute-force throttle for credential endpoints (shared limiter; expired windows are pruned).
 function authRateLimited(key: string, max = 10, windowMs = 15 * 60 * 1000): boolean {
-  const now = Date.now();
-  const entry = authAttempts.get(key);
-  if (!entry || entry.resetAt < now) {
-    authAttempts.set(key, { count: 1, resetAt: now + windowMs });
-    return false;
-  }
-  entry.count++;
-  return entry.count > max;
+  return rateLimiter.hit('auth:' + key, max, windowMs).limited;
+}
+
+/** Website clients ask for shorter sessions ({ client: 'web' }); the app keeps 30 days. */
+function sessionTtl(body: any): string | undefined {
+  return body?.client === 'web' ? WEB_TOKEN_TTL : undefined;
 }
 
 // Auth: Register
@@ -2432,7 +2796,11 @@ app.post('/api/auth/register', async (req, res) => {
     const cleanEmail = String(email).trim().toLowerCase();
     const name = String(displayName).trim();
     if (!EMAIL_RE.test(cleanEmail)) return res.status(400).json({ error: 'Enter a valid email address.' });
-    if (String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    const pwProblem = passwordProblem(String(password));
+    if (pwProblem) return res.status(400).json({ error: pwProblem });
+    if (characterType !== undefined && characterType !== null && characterType !== '' && !/^[a-z_]{2,20}$/i.test(String(characterType))) {
+      return res.status(400).json({ error: 'Invalid class.' });
+    }
     if (name.length < 2 || name.length > 40) return res.status(400).json({ error: 'Display name must be 2–40 characters.' });
     if (authRateLimited(`register:${req.ip}`, 20)) return res.status(429).json({ error: 'Too many attempts. Try again later.' });
 
@@ -2463,7 +2831,7 @@ app.post('/api/auth/register', async (req, res) => {
     localStore.saveUser(newUser);
 
     console.log(`✅ [Auth] User registered [ID: ${id}]`);
-    res.status(201).json({ user: publicUser(newUser), token: signUserToken(id) });
+    res.status(201).json({ user: publicUser(newUser), token: signUserToken(id, { ttl: sessionTtl(req.body) }) });
   } catch (err: any) {
     console.error('[Register] Error:', err.message);
     res.status(500).json({ error: 'Registration failed. Please try again.' });
@@ -2485,6 +2853,8 @@ app.post('/api/auth/login', async (req, res) => {
     if (!user.password_hash) {
       return res.status(401).json({ error: 'This account uses Google sign-in. Use "Continue with Google".' });
     }
+    // A hash that was published in source control is a shared credential: never accept it.
+    if (user.password_hash === PUBLIC_SEED_PASSWORD_HASH) return res.status(401).json({ error: 'Incorrect email or password.' });
     const isValid = await bcrypt.compare(String(password), user.password_hash);
     if (!isValid) return res.status(401).json({ error: 'Incorrect email or password.' });
     if (user.status && user.status !== 'active') {
@@ -2496,7 +2866,7 @@ app.post('/api/auth/login', async (req, res) => {
       color: user.color, password_hash: user.password_hash,
     });
     console.log(`✅ [Auth] User logged in [ID: ${user.id}]`);
-    res.json({ user: publicUser(user), token: signUserToken(user.id) });
+    res.json({ user: publicUser(user), token: signUserToken(user.id, { tokenVersion: Number(user.token_version) || 0, ttl: sessionTtl(req.body) }) });
   } catch (err: any) {
     console.error('[Login] Error:', err.message);
     res.status(500).json({ error: 'Login failed. Please try again.' });
@@ -2543,7 +2913,7 @@ app.post('/api/auth/google', async (req, res) => {
     if (user.status && user.status !== 'active') {
       return res.status(403).json({ error: accountBlockedMessage(user.status), code: 'ACCOUNT_' + String(user.status).toUpperCase() });
     }
-    res.json({ user: publicUser(user), token: signUserToken(user.id) });
+    res.json({ user: publicUser(user), token: signUserToken(user.id, { tokenVersion: Number(user.token_version) || 0, ttl: sessionTtl(req.body) }) });
   } catch (err: any) {
     console.error('[Auth] Google sign-in error:', err.message);
     res.status(500).json({ error: 'Google sign-in failed. Please try again.' });
@@ -2581,50 +2951,70 @@ app.post('/api/users/push-token', requireAuth, async (req, res) => {
   const userId = req.userId!;
   const { token } = req.body;
   if (!token || typeof token !== 'string' || !Expo.isExpoPushToken(token)) return res.status(400).json({ error: 'Invalid push token' });
+  pushTokens.set(userId, token);
+  localStore.upsertUser(userId, { expo_push_token: token });
+  if (!isDbConnected) return res.json({ success: true });
   try {
     await pool.query('UPDATE users SET expo_push_token = $1 WHERE id = $2', [token, userId]);
-    pushTokens.set(userId, token);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    serverError(res, err);
   }
 });
 
-// Arena Coin Boost
+// Arena Coin Boost (atomic 50-coin spend → 2x battle strength for 10 minutes)
 app.post('/api/territory/boost', requireAuth, async (req, res) => {
   const userId = req.userId!;
+  const expiresAtMs = Date.now() + BOOST_DURATION_MS;
   try {
     if (isDbConnected) {
-      const userRes = await pool.query('SELECT coins FROM users WHERE id = $1', [userId]);
-      const coins = userRes.rows[0]?.coins || 0;
-      if (coins < 50) {
-        return res.status(400).json({ error: 'Not enough Arena Coins. You need 50.' });
+      const upd = await pool.query(
+        `UPDATE users
+            SET coins = COALESCE(coins, 0) - 50
+          WHERE id = $1 AND COALESCE(coins, 0) >= 50
+          RETURNING coins`,
+        [userId]
+      );
+      if (upd.rowCount && upd.rowCount > 0) {
+        activeBoosts.set(userId, expiresAtMs);
+        return res.json({
+          success: true,
+          remainingCoins: upd.rows[0].coins,
+          multiplier: 2,
+          expiresAt: new Date(expiresAtMs).toISOString(),
+        });
       }
-      await pool.query('UPDATE users SET coins = coins - 50 WHERE id = $1', [userId]);
-      return res.json({ success: true, remainingCoins: coins - 50 });
+      const userRes = await pool.query('SELECT coins FROM users WHERE id = $1', [userId]);
+      if (!userRes.rowCount) return res.status(404).json({ error: 'User not found' });
+      return res.status(400).json({ error: 'Not enough Arena Coins. You need 50.' });
     }
     // Local fallback
     const localUser = localStore.getUserById(userId);
     if (!localUser) return res.status(404).json({ error: 'User not found' });
-    const coins = localUser.coins || 0;
+    const coins = localUser.coins ?? 0;
     if (coins < 50) {
       return res.status(400).json({ error: 'Not enough Arena Coins. You need 50.' });
     }
     localStore.upsertUser(userId, { coins: coins - 50 });
-    res.json({ success: true, remainingCoins: coins - 50 });
+    activeBoosts.set(userId, expiresAtMs);
+    res.json({
+      success: true,
+      remainingCoins: coins - 50,
+      multiplier: 2,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    });
   } catch (err: any) {
-    // Final fallback to local store
-    try {
-      const localUser = localStore.getUserById(userId);
-      if (!localUser) return res.status(404).json({ error: 'User not found' });
-      const coins = localUser.coins || 0;
-      if (coins < 50) return res.status(400).json({ error: 'Not enough Arena Coins. You need 50.' });
-      localStore.upsertUser(userId, { coins: coins - 50 });
-      return res.json({ success: true, remainingCoins: coins - 50 });
-    } catch {
-      res.status(500).json({ error: err.message });
-    }
+    serverError(res, err);
   }
+});
+
+// Unknown API routes and unhandled errors answer in JSON without internal details.
+app.use(apiNotFound());
+app.use(jsonErrorHandler());
+
+// An async handler that throws outside its try/catch must not take the whole server down.
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[Process] Unhandled promise rejection:', reason?.message || reason);
 });
 
 server.listen(PORT, () => {

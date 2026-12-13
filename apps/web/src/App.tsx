@@ -10,7 +10,7 @@ import Player from './pages/Player';
 import News from './pages/News';
 import Download from './pages/Download';
 import Contact from './pages/Contact';
-import { DeleteAccount, NotFound, Privacy, Terms } from './pages/Legal';
+import { AccountDeleted, DeleteAccount, NotFound, Privacy, Terms } from './pages/Legal';
 import { LoginPage, RegisterPage } from './portal/AuthPages';
 import { PortalLayout } from './portal/PortalLayout';
 import Dashboard from './portal/Dashboard';
@@ -41,6 +41,7 @@ export function AppRoutes() {
         <Route path="privacy" element={<Privacy />} />
         <Route path="terms" element={<Terms />} />
         <Route path="delete-account" element={<DeleteAccount />} />
+        <Route path="account-deleted" element={<AccountDeleted />} />
         <Route path="login" element={<LoginPage />} />
         <Route path="register" element={<RegisterPage />} />
         <Route path="app" element={<PortalLayout />}>

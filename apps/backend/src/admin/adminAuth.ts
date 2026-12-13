@@ -33,6 +33,8 @@ export interface AdminContext {
   email: string | null;
   authTime: number;
   sessionId: string;
+  /** Account session version when the admin signed in (see users.token_version). */
+  tokenVersion: number;
 }
 
 declare global {
@@ -52,8 +54,10 @@ function adminSigningKey(): string {
 
 const KEY = adminSigningKey();
 
-export function signAdminToken(userId: string, authTime: number, sessionId: string = crypto.randomUUID()) {
-  const token = jwt.sign({ sub: userId, typ: 'admin', auth_time: authTime, sid: sessionId }, KEY, {
+export function signAdminToken(userId: string, authTime: number, sessionId: string = crypto.randomUUID(), tokenVersion = 0) {
+  const claims: Record<string, unknown> = { sub: userId, typ: 'admin', auth_time: authTime, sid: sessionId };
+  if (tokenVersion > 0) claims.tv = tokenVersion;
+  const token = jwt.sign(claims, KEY, {
     algorithm: 'HS256',
     expiresIn: ADMIN_TOKEN_TTL_SECONDS,
     audience: AUDIENCE,
@@ -62,8 +66,19 @@ export function signAdminToken(userId: string, authTime: number, sessionId: stri
   return { token, expiresAt: new Date(Date.now() + ADMIN_TOKEN_TTL_SECONDS * 1000).toISOString(), sessionId };
 }
 
+// Sessions ended with "Sign out". A signed-out token must stop working at once, not when
+// it expires (up to 30 minutes, renewable to 8 hours). Kept in memory until the session
+// could no longer be used anyway; a restart forgets the list (documented limitation).
+const endedSessions = new Map<string, number>(); // session id -> unix time it can be forgotten
+
+export function endAdminSession(sessionId: string, authTime: number) {
+  const now = Date.now() / 1000;
+  for (const [sid, until] of endedSessions) if (until <= now) endedSessions.delete(sid);
+  if (endedSessions.size < 100_000) endedSessions.set(sessionId, authTime + ADMIN_MAX_SESSION_SECONDS);
+}
+
 type AdminTokenCheck =
-  | { ok: true; userId: string; authTime: number; sessionId: string }
+  | { ok: true; userId: string; authTime: number; sessionId: string; tokenVersion: number }
   | { ok: false; code: 'ADMIN_SESSION_MISSING' | 'ADMIN_SESSION_EXPIRED' | 'ADMIN_SESSION_INVALID' };
 
 export function verifyAdminToken(token: string | undefined): AdminTokenCheck {
@@ -74,7 +89,8 @@ export function verifyAdminToken(token: string | undefined): AdminTokenCheck {
       return { ok: false, code: 'ADMIN_SESSION_INVALID' };
     }
     if (Date.now() / 1000 - p.auth_time > ADMIN_MAX_SESSION_SECONDS) return { ok: false, code: 'ADMIN_SESSION_EXPIRED' };
-    return { ok: true, userId: p.sub, authTime: p.auth_time, sessionId: p.sid };
+    if (endedSessions.has(p.sid)) return { ok: false, code: 'ADMIN_SESSION_EXPIRED' };
+    return { ok: true, userId: p.sub, authTime: p.auth_time, sessionId: p.sid, tokenVersion: Number(p.tv) || 0 };
   } catch (e: any) {
     return { ok: false, code: e?.name === 'TokenExpiredError' ? 'ADMIN_SESSION_EXPIRED' : 'ADMIN_SESSION_INVALID' };
   }
@@ -135,7 +151,9 @@ export function createAdminGuard(pool: Pool) {
       let row: any;
       try {
         const r = await pool.query(
-          'SELECT id, email, display_name, admin_role, status FROM users WHERE id = $1',
+          // token_version via to_jsonb: works before and after migrate-v11-security.sql.
+          `SELECT id, email, display_name, admin_role, status, (to_jsonb(u) ->> 'token_version')::int AS token_version
+             FROM users u WHERE id = $1`,
           [check.userId]
         );
         row = r.rows[0];
@@ -149,6 +167,10 @@ export function createAdminGuard(pool: Pool) {
       if (!row || !isAdminRole(row.admin_role) || row.status !== 'active') {
         return res.status(403).json({ error: 'Your admin access has been removed.', code: 'ADMIN_ACCESS_REVOKED' });
       }
+      // "Log out everywhere", a password change or a reset ends admin sessions too.
+      if ((Number(row.token_version) || 0) > check.tokenVersion) {
+        return res.status(401).json({ error: 'Your session has ended. Sign in again.', code: 'ADMIN_SESSION_REVOKED' });
+      }
       const role = row.admin_role as AdminRole;
       req.admin = {
         id: row.id,
@@ -157,6 +179,7 @@ export function createAdminGuard(pool: Pool) {
         email: row.email || null,
         authTime: check.authTime,
         sessionId: check.sessionId,
+        tokenVersion: check.tokenVersion,
       };
       const missing = permissions.filter((p) => !hasPermission(role, p));
       if (missing.length) {

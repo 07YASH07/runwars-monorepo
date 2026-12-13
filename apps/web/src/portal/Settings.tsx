@@ -6,6 +6,7 @@ import type { RunnerClass } from '@strideclash/ui';
 import { usePageTitle } from '../components/Layout';
 import { usePortal } from './auth';
 import type { FullProfileUser } from './portalApi';
+import AccountSecurity from './AccountSecurity';
 
 const NAME_MAX = 40;
 const BIO_MAX = 160;
@@ -163,9 +164,11 @@ export default function Settings() {
             Log out
           </Button>
           <Link to="/app/reports">My reports</Link>
-          <Link to="/delete-account">Delete your account</Link>
+          <Link to="/delete-account">About account deletion</Link>
         </div>
       </Card>
+
+      <AccountSecurity />
     </>
   );
 }

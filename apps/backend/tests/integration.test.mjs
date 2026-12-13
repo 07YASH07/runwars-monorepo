@@ -79,6 +79,7 @@ before(async () => {
       PORT: String(PORT), DATABASE_URL: DB_URL, JWT_SECRET, ADMIN_SECRET_KEY: ADMIN_KEY,
       LOCAL_DB_DIR: tmpStore, FIREBASE_STORAGE_BUCKET: BUCKET,
       EXPO_PUSH_DISABLED: '1', // campaigns count push targets but never contact Expo in tests
+      CORS_ORIGINS: 'https://web.test.example', // Phase 9: strict browser allow-list
     },
   });
   server.stdout.on('data', d => { serverLog += d; });
@@ -1662,4 +1663,330 @@ test('before migrate-v10: progression endpoints say they are unavailable and gam
   assert.equal((await api('GET', '/api/me/notifications', { token: p.userToken })).body.available, false);
   staff.admin.adminToken = (await adminLogin(staff.admin)).body.token;
   assert.equal((await api('GET', '/api/admin/seasons', as('admin'))).body.code, 'PROGRESSION_MIGRATION_PENDING');
+});
+
+// ─── Security hardening and account controls (Phase 9) ──────────────────────
+
+const V11 = !process.env.SKIP_V11; // the suite also runs against a database without migrate-v11
+const ALLOWED_ORIGIN = 'https://web.test.example'; // CORS_ORIGINS of the test server
+const raw = (url, init = {}) => fetch(BASE + url, init);
+const p9 = {};
+/** Fails fast instead of hanging the whole suite when an expected event never arrives. */
+const within = (promise, label, ms = 8000) =>
+  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for ' + label)), ms))]);
+const bcrypt9 = require('bcryptjs');
+const PW_HASH9 = bcrypt9.hashSync(PW, 4); // low cost: test speed only
+/**
+ * Password account created directly in the throwaway database (test fixture), so the
+ * suite stays under the real per-IP registration limit (20 per 15 minutes from 127.0.0.1).
+ */
+async function makePwAccount(label, role = null) {
+  const id = 'usr_t9_' + uniq() + uniq();
+  const email = `${label}_${uniq()}@test.local`;
+  await sql(
+    `INSERT INTO users (id, email, display_name, character_type, color, password_hash) VALUES ($1, $2, $3, 'scout', '#00BFFF', $4)`,
+    [id, email, label + ' ' + uniq(), PW_HASH9]
+  );
+  if (role) await sql('UPDATE users SET admin_role = $2 WHERE id = $1', [id, role]);
+  return { id, email, userToken: jwt.sign({ sub: id }, JWT_SECRET, { algorithm: 'HS256', expiresIn: '1h' }) };
+}
+
+test('security headers on API responses; admin console gets its own CSP; spoofed proxy headers are ignored', async () => {
+  const r = await raw('/api/feed', { headers: { 'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '203.0.113.9' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('x-powered-by'), null);
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(r.headers.get('x-frame-options'), 'DENY');
+  assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.match(r.headers.get('content-security-policy'), /default-src 'none'.*frame-ancestors 'none'/);
+  assert.equal(r.headers.get('strict-transport-security'), null, 'X-Forwarded-Proto is not trusted without TRUST_PROXY');
+  const admin = await raw('/admin/');
+  assert.match(admin.headers.get('content-security-policy') || '', /script-src 'self'/);
+  assert.match(admin.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+});
+
+test('errors: malformed JSON, oversized bodies, unknown routes and database errors reveal nothing internal', async () => {
+  const bad = await raw('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"email":' });
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json();
+  assert.equal(badBody.code, 'BAD_JSON');
+  assert.doesNotMatch(JSON.stringify(badBody), /at |SyntaxError|node_modules/);
+  const big = await raw('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'x'.repeat(1_100_000) }) });
+  assert.equal(big.status, 413);
+  const nf = await api('GET', '/api/no-such-route');
+  assert.equal(nf.status, 404);
+  assert.equal(nf.body.code, 'NOT_FOUND');
+  // A database error (text compared with an integer column) used to return Postgres's own message.
+  const dbErr = await api('GET', '/api/posts/not-a-number/comments');
+  assert.equal(dbErr.status, 500);
+  assert.equal(dbErr.body.error, 'Something went wrong. Please try again.');
+  assert.doesNotMatch(JSON.stringify(dbErr.body), /syntax|integer|postgres|relation/i);
+});
+
+test('CORS: allow-listed origins only for browsers; native clients (no Origin) unaffected', async () => {
+  const none = await raw('/api/feed');
+  assert.equal(none.status, 200, 'no Origin header: the Android app');
+  const ok = await raw('/api/feed', { headers: { Origin: ALLOWED_ORIGIN } });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN);
+  assert.match(ok.headers.get('vary') || '', /Origin/);
+  const evil = await raw('/api/feed', { headers: { Origin: 'https://evil.example' } });
+  assert.equal(evil.status, 403);
+  assert.equal((await evil.json()).code, 'ORIGIN_NOT_ALLOWED');
+  assert.equal(evil.headers.get('access-control-allow-origin'), null);
+  const pre = await raw('/api/posts', { method: 'OPTIONS', headers: { Origin: ALLOWED_ORIGIN, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' } });
+  assert.equal(pre.status, 204);
+  assert.match(pre.headers.get('access-control-allow-methods') || '', /POST/);
+  assert.match((pre.headers.get('access-control-allow-headers') || '').toLowerCase(), /authorization/);
+  const preEvil = await raw('/api/posts', { method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' } });
+  assert.equal(preEvil.status, 403);
+  // WebSockets: a page on another site cannot open a live connection.
+  const blocked = await new Promise((resolve) => {
+    const s = ioClient(BASE, { transports: ['websocket'], extraHeaders: { Origin: 'https://evil.example' }, reconnection: false, timeout: 5000 });
+    s.on('connect', () => { s.close(); resolve(false); });
+    s.on('connect_error', () => { s.close(); resolve(true); });
+  });
+  assert.ok(blocked, 'socket from a disallowed origin refused');
+  const allowed = ioClient(BASE, { transports: ['websocket'], extraHeaders: { Origin: ALLOWED_ORIGIN }, reconnection: false, timeout: 5000 });
+  await new Promise((resolve, reject) => { allowed.on('connect', resolve); allowed.on('connect_error', reject); });
+  allowed.close();
+});
+
+test('rate limits: per-account post limit with Retry-After; other players unaffected', async () => {
+  const spammer = await makePwAccount('spammer', null);
+  for (let i = 0; i < 30; i++) {
+    const r = await api('POST', '/api/posts', { token: spammer.userToken, body: { content: `post ${i}` } });
+    assert.equal(r.status, 201, `post ${i}: ${JSON.stringify(r.body)}`);
+  }
+  const res = await raw('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${spammer.userToken}` }, body: JSON.stringify({ content: 'one too many' }) });
+  assert.equal(res.status, 429);
+  assert.equal((await res.json()).code, 'RATE_LIMITED');
+  assert.ok(Number(res.headers.get('retry-after')) > 0);
+  const other = await api('POST', '/api/posts', { token: B.token, body: { content: 'still fine' } });
+  assert.equal(other.status, 201, 'limits are per account, not shared');
+});
+
+test('sessions: website tokens last 12 hours, app tokens 30 days', async () => {
+  const web = await api('POST', '/api/auth/login', { body: { email: alice.email, password: alice.password, client: 'web' } });
+  const app = await api('POST', '/api/auth/login', { body: { email: alice.email, password: alice.password } });
+  const w = jwt.decode(web.body.token);
+  const a = jwt.decode(app.body.token);
+  assert.equal(w.exp - w.iat, 12 * 3600);
+  assert.equal(a.exp - a.iat, 30 * 86400);
+});
+
+test('change password: needs the current password, signs out other devices, keeps this one', async () => {
+  p9.cp = await makePwAccount('changer', null);
+  const second = (await api('POST', '/api/auth/login', { body: { email: p9.cp.email, password: PW } })).body.token;
+  const wrong = await api('POST', '/api/auth/change-password', { token: p9.cp.userToken, body: { currentPassword: 'nope-nope', newPassword: 'brandnew123' } });
+  assert.equal(wrong.status, 403, 'not 401: a typo must not sign the website out');
+  assert.equal(wrong.body.code, 'WRONG_PASSWORD');
+  assert.equal((await api('POST', '/api/auth/change-password', { token: p9.cp.userToken, body: { currentPassword: PW, newPassword: '123' } })).status, 400);
+  assert.equal((await api('POST', '/api/auth/change-password', { token: p9.cp.userToken, body: { currentPassword: PW, newPassword: 'x'.repeat(200) } })).status, 400);
+  const ok = await api('POST', '/api/auth/change-password', { token: p9.cp.userToken, body: { currentPassword: PW, newPassword: 'brandnew123', client: 'web' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.otherSessionsSignedOut, V11);
+  assert.equal((await api('GET', '/api/auth/me', { token: ok.body.token })).status, 200, 'the new token works');
+  const old = await api('GET', '/api/auth/me', { token: second });
+  if (V11) {
+    assert.equal(old.status, 401);
+    assert.equal(old.body.code, 'TOKEN_REVOKED');
+  } else {
+    assert.equal(old.status, 200, 'before migrate-v11 other sessions continue (and the response says so)');
+  }
+  assert.equal((await api('POST', '/api/auth/login', { body: { email: p9.cp.email, password: PW } })).status, 401, 'old password refused');
+  assert.equal((await api('POST', '/api/auth/login', { body: { email: p9.cp.email, password: 'brandnew123' } })).status, 200);
+  // Throttled: 5 attempts per 15 minutes per account (2 used above).
+  const codes = [];
+  for (let i = 0; i < 4; i++) codes.push((await api('POST', '/api/auth/change-password', { token: ok.body.token, body: { currentPassword: 'guess' + i, newPassword: 'another123' } })).status);
+  assert.deepEqual(codes, [403, 403, 403, 429]);
+});
+
+test('log out everywhere: every token and live connection of the account ends', { skip: !V11 && 'needs migrate-v11' }, async () => {
+  const u = await makePwAccount('everywhere', null);
+  const phone = (await api('POST', '/api/auth/login', { body: { email: u.email, password: PW } })).body.token;
+  const sock = await connect(phone);
+  sock.emit('playerJoin', { userId: u.id, displayName: 'Everywhere', characterType: 'scout', color: '#00BFFF' });
+  const dropped = new Promise((r) => sock.on('disconnect', r));
+  const r = await api('POST', '/api/auth/logout-all', { token: u.userToken });
+  assert.equal(r.status, 200);
+  await within(dropped, 'socket disconnect');
+  for (const t of [u.userToken, phone]) {
+    const me = await api('GET', '/api/auth/me', { token: t });
+    assert.equal(me.status, 401);
+    assert.equal(me.body.code, 'TOKEN_REVOKED');
+  }
+  const again = ioClient(BASE, { transports: ['websocket'], auth: { token: phone }, reconnection: false, timeout: 5000 });
+  assert.equal((await within(new Promise((res) => again.on('auth:error', res)), 'auth:error')).code, 'TOKEN_REVOKED', 'reconnects only as a spectator');
+  again.close();
+  const fresh = await api('POST', '/api/auth/login', { body: { email: u.email, password: PW } });
+  assert.equal(fresh.status, 200);
+  assert.equal((await api('GET', '/api/auth/me', { token: fresh.body.token })).status, 200, 'signing in again works');
+});
+
+test('log out everywhere also ends admin console sessions', { skip: !V11 && 'needs migrate-v11' }, async () => {
+  // Reuses the analyst's existing admin session: the suite is close to the real admin
+  // sign-in limit (30 per IP per 15 minutes), which this test must not raise.
+  const session = staff.analyst.adminToken;
+  assert.equal((await api('GET', '/api/admin/session', { token: session })).status, 200);
+  assert.equal((await api('POST', '/api/auth/logout-all', { token: staff.analyst.userToken })).status, 200);
+  const after = await api('GET', '/api/admin/session', { token: session });
+  assert.equal(after.status, 401);
+  assert.equal(after.body.code, 'ADMIN_SESSION_REVOKED');
+  const otherAdmin = await api('GET', '/api/admin/session', as('super_admin'));
+  assert.equal(otherAdmin.status, 200, 'other admins are unaffected');
+});
+
+test('before migrate-v11: log out everywhere says it is unavailable and changes nothing', { skip: V11 && 'only runs without migrate-v11' }, async () => {
+  const u = await makePwAccount('prev11', null);
+  const r = await api('POST', '/api/auth/logout-all', { token: u.userToken });
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, 'SESSIONS_MIGRATION_PENDING');
+  assert.equal((await api('GET', '/api/auth/me', { token: u.userToken })).status, 200);
+});
+
+test('socket: joining cannot rename a player or bypass validation; malformed updates are ignored', async () => {
+  const u = await makePwAccount('joiner', null);
+  const stored = (await sql('SELECT display_name, character_type, color FROM users WHERE id = $1', [u.id]))[0];
+  const s = await connect(u.userToken);
+  const seen = new Promise((r) => s.on('livePlayersUpdate', (list) => { const me = list.find((p) => p.userId === u.id); if (me) r(me); }));
+  s.emit('playerJoin', { userId: u.id, displayName: 'Renamed '.repeat(80), characterType: '<script>', color: 'red;background:url(x)' });
+  const me = await within(seen, 'livePlayersUpdate');
+  assert.equal(me.displayName, stored.display_name, 'live map shows the stored name');
+  assert.equal(me.color, stored.color);
+  const after = (await sql('SELECT display_name, character_type, color FROM users WHERE id = $1', [u.id]))[0];
+  assert.deepEqual(after, stored, 'database row unchanged');
+  for (const bad of [null, {}, { point: null }, { point: { latitude: 'x', longitude: 1 } }, { point: { latitude: 999, longitude: 0 } }, { point: { latitude: 1, longitude: 2 }, speedKmh: -5 }]) {
+    s.emit('locationUpdate', bad);
+  }
+  for (let i = 0; i < 150; i++) s.emit('runStart', {}); // flood: excess events are dropped
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await raw('/health')).status, 200, 'server still healthy');
+  s.close();
+});
+
+test('delete account: confirmation, password re-check, staff refused', async () => {
+  const u = await makePwAccount('careful', null);
+  assert.equal((await api('POST', '/api/me/delete-account', { token: u.userToken, body: { password: PW } })).body.code, 'CONFIRMATION_REQUIRED');
+  assert.equal((await api('POST', '/api/me/delete-account', { token: u.userToken, body: { confirm: 'delete', password: PW } })).body.code, 'CONFIRMATION_REQUIRED');
+  assert.equal((await api('POST', '/api/me/delete-account', { token: u.userToken, body: { confirm: 'DELETE' } })).body.code, 'PASSWORD_REQUIRED');
+  const wrong = await api('POST', '/api/me/delete-account', { token: u.userToken, body: { confirm: 'DELETE', password: 'not-it' } });
+  assert.equal(wrong.status, 403);
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM users WHERE id = $1', [u.id]))[0].n, 1, 'nothing deleted');
+  assert.equal((await api('POST', '/api/me/delete-account', { token: A.token, body: { confirm: 'DELETE', password: PW, userId: u.id } })).status, 403, 'cannot target another account');
+  const staffer = await makePwAccount('staff-del', 'support');
+  const st = await api('POST', '/api/me/delete-account', { token: staffer.userToken, body: { confirm: 'DELETE', password: PW } });
+  assert.equal(st.status, 409);
+  assert.equal(st.body.code, 'ADMIN_ACCOUNT');
+  // Google-only account (no password): needs a fresh Google sign-in.
+  const g = await makePlayer('google-only');
+  assert.equal((await api('POST', '/api/me/delete-account', { token: g.userToken, body: { confirm: 'DELETE' } })).body.code, 'REAUTH_REQUIRED');
+  assert.equal((await api('POST', '/api/me/delete-account', { token: g.userToken, body: { confirm: 'DELETE', idToken: 'not-a-google-token' } })).body.code, 'REAUTH_FAILED');
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM users WHERE id = $1', [g.id]))[0].n, 1);
+});
+
+test("delete account: removes the player and their data, keeps others' records, signs out everywhere", async () => {
+  const u = await makePwAccount('leaver', null);
+  const phone = (await api('POST', '/api/auth/login', { body: { email: u.email, password: PW } })).body.token;
+  const run = await api('POST', '/api/runs', { token: u.userToken, body: { routePoints: loop({ lat: ARENA6.lat - 0.9 }), activityType: 'run', claim: { color: '#00BFFF' } } });
+  assert.equal(run.status, 201);
+  const zoneIds = (await sql('SELECT id FROM territories WHERE owner_id = $1', [u.id])).map((r) => r.id);
+  assert.ok(zoneIds.length >= 1, 'claimed a zone');
+  const post = (await api('POST', '/api/posts', { token: u.userToken, body: { content: 'bye soon' } })).body;
+  const alicePost = (await api('POST', '/api/posts', { token: A.token, body: { content: 'Alice stays' } })).body;
+  await api('POST', `/api/posts/${alicePost.id}/comments`, { token: u.userToken, body: { content: 'nice run' } });
+  await api('POST', `/api/posts/${alicePost.id}/like`, { token: u.userToken });
+  await api('POST', `/api/posts/${post.id}/comments`, { token: A.token, body: { content: 'Alice comments on the leaver' } });
+  await api('POST', '/api/followers/follow', { token: u.userToken, body: { followingId: A.id } });
+  await api('POST', '/api/followers/follow', { token: A.token, body: { followingId: u.id } });
+  if (V8) {
+    await sql(
+      `INSERT INTO battles (attacker_id, defender_id, winner_id, loser_id, outcome, rule, attacker_value, defender_value, attacker_zone, defender_zone)
+       VALUES ($1, $2, $1, $2, 'attacker_won', 'test', 2, 1, $3::jsonb, $4::jsonb)`,
+      [u.id, A.id, JSON.stringify({ id: 'z1', ownerId: u.id, polygon: [{ latitude: 1, longitude: 2 }], areaSquareMeters: 10 }), JSON.stringify({ id: 'z2', ownerId: A.id, polygon: [{ latitude: 3, longitude: 4 }], areaSquareMeters: 12 })]
+    );
+  }
+  if (V10 && V8) assert.ok((await sql('SELECT COUNT(*)::int n FROM xp_events WHERE user_id = $1', [u.id]))[0].n > 0, 'had XP');
+  const before = (await sql('SELECT (SELECT COUNT(*)::int FROM runs WHERE user_id = $1) runs, (SELECT COUNT(*)::int FROM posts WHERE user_id = $1) posts', [u.id]))[0];
+  assert.ok(before.posts >= 2, 'own post plus server-generated activity posts');
+  const sock = await connect(phone);
+  const dropped = new Promise((r) => sock.on('disconnect', r));
+
+  const del = await api('POST', '/api/me/delete-account', { token: u.userToken, body: { confirm: 'DELETE', password: PW } });
+  assert.equal(del.status, 200, JSON.stringify(del.body));
+  assert.equal(del.body.deleted, true);
+  assert.equal(del.body.removed.activities, before.runs);
+  assert.equal(del.body.removed.posts, before.posts);
+  assert.equal(del.body.removed.comments, 1);
+  assert.equal(del.body.removed.likes, 1);
+  assert.equal(del.body.removed.follows, 2);
+  assert.equal(del.body.photos, 'not_configured', 'storage purge is off unless enabled');
+  await within(dropped, 'socket disconnect');
+
+  const count = async (q, p = [u.id]) => (await sql(q, p))[0].n;
+  assert.equal(await count('SELECT COUNT(*)::int n FROM users WHERE id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM runs WHERE user_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM territories WHERE owner_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM posts WHERE user_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM comments WHERE user_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM likes WHERE user_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM followers WHERE follower_id = $1 OR following_id = $1'), 0);
+  assert.equal(await count('SELECT COUNT(*)::int n FROM comments WHERE post_id = $1', [post.id]), 0, 'comments on the deleted post go with it');
+  assert.equal(await count('SELECT COUNT(*)::int n FROM posts WHERE id = $1', [alicePost.id]), 1, 'the other player keeps their post');
+  if (V10) {
+    for (const t of ['xp_events', 'user_achievements', 'notifications']) assert.equal(await count(`SELECT COUNT(*)::int n FROM ${t} WHERE user_id = $1`), 0, t);
+  }
+  if (V8) {
+    const b = (await sql('SELECT attacker_zone, defender_zone FROM battles WHERE attacker_id = $1', [u.id]))[0];
+    assert.deepEqual(b.attacker_zone.polygon, [], 'the deleted player zone outline is erased');
+    assert.equal(b.attacker_zone.redacted, true);
+    assert.equal(b.defender_zone.polygon.length, 1, 'the opponent record is untouched');
+  }
+  if (V11) {
+    const rec = await sql('SELECT method, actor_id, removed, storage_status, completed_at, to_jsonb(r)::text AS raw FROM account_deletion_requests r WHERE user_id = $1', [u.id]);
+    assert.equal(rec.length, 1);
+    assert.equal(rec[0].method, 'self_service');
+    assert.equal(rec[0].actor_id, null);
+    assert.equal(rec[0].storage_status, 'not_configured');
+    assert.ok(rec[0].completed_at);
+    assert.ok(!rec[0].raw.includes(u.email) && !rec[0].raw.includes('leaver'), 'no email or name in the record');
+  }
+  // Every session of the deleted account is dead, and it is gone from public views.
+  for (const t of [u.userToken, phone]) {
+    const me = await api('GET', '/api/auth/me', { token: t });
+    assert.equal(me.status, 401);
+    assert.equal(me.body.code, 'ACCOUNT_DELETED');
+  }
+  assert.equal((await api('POST', '/api/posts', { token: phone, body: { content: 'ghost' } })).status, 401);
+  assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: PW } })).status, 401);
+  const territories = (await api('GET', '/territories')).body;
+  assert.ok(Array.isArray(territories) && !territories.some((t) => zoneIds.includes(t.id)), 'zones gone from the map');
+  assert.equal((await api('GET', `/api/profile/${u.id}`)).status, 404);
+  // The email is free again for a brand-new account.
+  assert.equal(await count('SELECT COUNT(*)::int n FROM users WHERE lower(email) = lower($1)', [u.email]), 0);
+});
+
+test('admin deletion uses the same removal and leaves a deletion record', async () => {
+  const victim = await makePwAccount('admindel', null);
+  await api('POST', '/api/posts', { token: victim.userToken, body: { content: 'to be removed' } });
+  const r = await api('DELETE', `/api/admin/user/${victim.id}`, { ...as('super_admin'), body: { reason: 'Requested by email' } });
+  assert.equal(r.status, 200);
+  assert.equal((await sql('SELECT COUNT(*)::int n FROM posts WHERE user_id = $1', [victim.id]))[0].n, 0);
+  assert.equal((await api('GET', '/api/auth/me', { token: victim.userToken })).body.code, 'ACCOUNT_DELETED');
+  const log = await sql(`SELECT details FROM admin_audit_log WHERE action = 'user.delete' AND target_id = $1`, [victim.id]);
+  assert.equal(log[0].details.removed.posts, 1);
+  if (V11) {
+    const rec = await sql('SELECT method, actor_id FROM account_deletion_requests WHERE user_id = $1', [victim.id]);
+    assert.deepEqual(rec, [{ method: 'admin', actor_id: staff.super_admin.id }]);
+  }
+});
+
+test('admin sign-out ends that admin session immediately (not when the token expires)', async () => {
+  const token = staff.support.adminToken;
+  assert.equal((await api('GET', '/api/admin/session', { token })).status, 200);
+  assert.equal((await api('POST', '/api/admin/session/logout', { token })).status, 200);
+  assert.equal((await api('GET', '/api/admin/session', { token })).status, 401, 'signed-out token refused');
+  assert.equal((await api('POST', '/api/admin/session/refresh', { token })).status, 401, 'and cannot be renewed');
+  assert.equal((await api('GET', '/api/admin/session', as('super_admin'))).status, 200, 'other sessions unaffected');
 });

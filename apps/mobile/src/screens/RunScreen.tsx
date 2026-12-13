@@ -43,7 +43,7 @@ import {
   formatElapsedTime,
   requestLocationPermissions,
 } from '@/services/LocationService';
-import { getBackgroundPoints, clearBackgroundPoints } from '@/services/BackgroundLocationService';
+import { getBackgroundPoints, loadPersistedBackgroundPoints, clearBackgroundPoints } from '@/services/BackgroundLocationService';
 import type { GeoPoint } from '@runwars/shared';
 import { CHARACTER_EMOJI } from '@runwars/shared';
 import * as Location from 'expo-location';
@@ -169,6 +169,10 @@ function runReducer(state: RunState, action: RunAction): RunState {
 
     case 'ADD_POINT': {
       if (state.isPaused) return state;
+      const last = state.routePoints[state.routePoints.length - 1];
+      if (last && action.point.timestamp <= last.timestamp) {
+        return state;
+      }
       const newPoints = [...state.routePoints, action.point];
       return {
         ...state,
@@ -279,6 +283,7 @@ export default function RunScreen() {
   }, [pulseAnim]);
 
   const [activeZoneOwner, setActiveZoneOwner] = useState<{ name: string; color: string } | null>(null);
+  const [boostBusy, setBoostBusy] = useState(false);
 
   const checkTerritoryEntry = useCallback((point: GeoPoint) => {
     let found: { name: string; color: string } | null = null;
@@ -642,8 +647,8 @@ export default function RunScreen() {
             sessionIdRef.current = null; // prevent double-submit
             dispatch({ type: 'STOP_RUN' });
 
-            const currentPoints = [...state.routePoints];
-            const bgPoints = getBackgroundPoints();
+            const currentPoints = [...stateRef.current.routePoints];
+            const bgPoints = await loadPersistedBackgroundPoints();
             const mergedPoints = [...currentPoints];
             for (const bgPt of bgPoints) {
               if (!mergedPoints.some(pt => pt.timestamp === bgPt.timestamp)) {
@@ -655,7 +660,7 @@ export default function RunScreen() {
             clearBackgroundPoints();
 
             const mappedActivity = (activityType === 'bike' ? 'cycle' : activityType) as 'run' | 'walk' | 'cycle';
-            const elapsed = state.elapsedSeconds;
+            const elapsed = stateRef.current.elapsedSeconds;
             const avgSpeed = elapsed > 0 ? (finalDistance / 1000) / (elapsed / 3600) : 0;
 
             if (!user?.uid || mergedPoints.length < 2) {
@@ -874,6 +879,37 @@ export default function RunScreen() {
             </Text>
           </View>
 
+          <TouchableOpacity
+            style={[styles.battleBoostBtn, { backgroundColor: activeZoneOwner.color, opacity: boostBusy ? 0.6 : 1 }]}
+            disabled={boostBusy}
+            testID="run-boost-btn"
+            onPress={async () => {
+              if (boostBusy) return;
+              setBoostBusy(true);
+              try {
+                const res = await apiFetch('/api/territory/boost', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({}),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                  Alert.alert(
+                    '⚡ 2X BATTLE BOOST ACTIVE',
+                    `2x capture strength enabled for 10 minutes! Remaining Arena Coins: ${data.remainingCoins}`
+                  );
+                } else {
+                  Alert.alert('Boost Unavailable', data.error || 'Could not activate Arena Boost.');
+                }
+              } catch {
+                Alert.alert('Network Error', 'Could not reach server to activate boost.');
+              } finally {
+                setBoostBusy(false);
+              }
+            }}
+          >
+            <Text style={styles.battleBoostText}>{boostBusy ? 'BOOSTING...' : 'BOOST ⚡'}</Text>
+          </TouchableOpacity>
         </View>
       )}
 

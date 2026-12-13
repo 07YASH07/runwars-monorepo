@@ -10,7 +10,7 @@ import { CURSOR_SQL, nextCursor, parseCursor, parseLimit } from '../routes/pagin
 import { isMigrationMissing } from './accountStatus';
 import type { AccountStatusCache } from './accountStatus';
 import type { AdminGuard } from './adminAuth';
-import { ADMIN_MAX_SESSION_SECONDS, signAdminToken, writeAudit } from './adminAuth';
+import { ADMIN_MAX_SESSION_SECONDS, endAdminSession, signAdminToken, writeAudit } from './adminAuth';
 import {
   ADMIN_ROLES,
   ROLE_LABELS,
@@ -85,7 +85,8 @@ export function registerAdminRoutes(app: express.Express, deps: AdminRouteDeps) 
         return res.status(429).json({ error: 'Too many sign-in attempts. Try again in 15 minutes.' });
       }
       const r = await pool.query(
-        'SELECT id, email, display_name, password_hash, admin_role, status FROM users WHERE lower(email) = $1 LIMIT 1',
+        `SELECT id, email, display_name, password_hash, admin_role, status, (to_jsonb(u) ->> 'token_version')::int AS token_version
+           FROM users u WHERE lower(email) = $1 LIMIT 1`,
         [email]
       );
       const user = r.rows[0];
@@ -104,7 +105,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminRouteDeps) 
         return res.status(401).json({ error: GENERIC_LOGIN_ERROR, code: 'ADMIN_LOGIN_FAILED' });
       }
       const authTime = Math.floor(Date.now() / 1000);
-      const session = signAdminToken(user.id, authTime);
+      const session = signAdminToken(user.id, authTime, undefined, Number(user.token_version) || 0);
       await writeAudit(pool, req, {
         action: 'admin.login',
         actor: { id: user.id, role: user.admin_role },
@@ -133,7 +134,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminRouteDeps) 
     requirePermission(),
     handle(async (req, res) => {
       const a = req.admin!;
-      const session = signAdminToken(a.id, a.authTime, a.sessionId);
+      const session = signAdminToken(a.id, a.authTime, a.sessionId, a.tokenVersion);
       res.json({ token: session.token, expiresAt: session.expiresAt });
     })
   );
@@ -143,6 +144,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminRouteDeps) 
     requirePermission(),
     handle(async (req, res) => {
       await writeAudit(pool, req, { action: 'admin.logout', details: { sessionId: req.admin!.sessionId } });
+      endAdminSession(req.admin!.sessionId, req.admin!.authTime); // the token stops working now
       res.json({ success: true });
     })
   );

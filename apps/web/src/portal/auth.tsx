@@ -15,6 +15,35 @@ import { authApi, portalApi } from './portalApi';
 import type { PortalApi, SessionUser } from './portalApi';
 
 const STORAGE_KEY = 'strideclash.session';
+const SIGN_OUT_KEY = 'strideclash.signout';
+
+/**
+ * Where to go after an intentional sign-out (and what to say). RequireAuth
+ * honours it instead of its usual "log in again" redirect; the destination
+ * page clears it. Only these destinations are accepted.
+ */
+export interface SignOutIntent {
+  to: '/login' | '/account-deleted';
+  notice?: string;
+}
+
+export function readSignOutIntent(): SignOutIntent | null {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(SIGN_OUT_KEY) || 'null');
+    if (!v || (v.to !== '/login' && v.to !== '/account-deleted')) return null;
+    return { to: v.to, notice: typeof v.notice === 'string' ? v.notice : undefined };
+  } catch {
+    return null;
+  }
+}
+
+export function clearSignOutIntent() {
+  try {
+    sessionStorage.removeItem(SIGN_OUT_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 interface StoredSession {
   token: string;
@@ -50,9 +79,12 @@ interface AuthValue {
   api: PortalApi | null;
   login: (email: string, password: string) => Promise<void>;
   register: (input: { email: string; password: string; displayName: string; characterType: string; color: string }) => Promise<void>;
-  logout: () => void;
+  /** Signs out of this browser; an intent sends the user somewhere specific afterwards. */
+  logout: (intent?: SignOutIntent) => void;
   /** Updates the cached user after a profile edit. */
   patchUser: (patch: Partial<SessionUser>) => void;
+  /** Swaps in a new token for the same account (after a password change). */
+  replaceToken: (token: string) => void;
 }
 
 const AuthContext = createContext<AuthValue | null>(null);
@@ -104,9 +136,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const r = await authApi.register(input);
         apply({ token: r.token, user: r.user });
       },
-      logout: () => apply(null),
+      logout: (intent) => {
+        if (intent) {
+          try {
+            sessionStorage.setItem(SIGN_OUT_KEY, JSON.stringify(intent));
+          } catch {
+            /* storage unavailable: the usual redirect applies */
+          }
+        }
+        apply(null);
+      },
       patchUser: (patch) => {
         if (session) apply({ token: session.token, user: { ...session.user, ...patch } });
+      },
+      replaceToken: (token) => {
+        if (session) apply({ token, user: session.user });
       },
     }),
     [status, session, apply]
@@ -138,6 +182,8 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const location = useLocation();
   if (status === 'checking') return <Spinner label="Checking your session…" />;
   if (status === 'signed-out') {
+    const intent = readSignOutIntent();
+    if (intent) return <Navigate to={intent.to} replace />;
     const next = location.pathname + location.search;
     return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
   }

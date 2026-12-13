@@ -48,14 +48,23 @@ export function deriveSigningKey(label: string): string {
   return crypto.createHmac('sha256', JWT_SECRET).update(label).digest('hex');
 }
 
+/** Android app sessions (kept for long offline stretches). */
 export const TOKEN_TTL = '30d';
+/** Website sessions: the token lives in sessionStorage, so a shorter life costs nothing. */
+export const WEB_TOKEN_TTL = '12h';
 
-export function signUserToken(userId: string): string {
-  return jwt.sign({ sub: userId }, JWT_SECRET, { algorithm: 'HS256', expiresIn: TOKEN_TTL });
+/**
+ * Issues a backend session. `tv` is the account's session version
+ * (users.token_version): bumping it revokes every token issued before.
+ */
+export function signUserToken(userId: string, opts: { tokenVersion?: number; ttl?: string } = {}): string {
+  const claims: Record<string, unknown> = { sub: userId };
+  if (opts.tokenVersion && opts.tokenVersion > 0) claims.tv = opts.tokenVersion;
+  return jwt.sign(claims, JWT_SECRET, { algorithm: 'HS256', expiresIn: (opts.ttl || TOKEN_TTL) as any });
 }
 
 export type TokenCheck =
-  | { ok: true; userId: string }
+  | { ok: true; userId: string; tokenVersion: number }
   | { ok: false; code: 'TOKEN_MISSING' | 'TOKEN_EXPIRED' | 'TOKEN_INVALID' };
 
 export function verifyUserToken(token: string | undefined | null): TokenCheck {
@@ -64,7 +73,7 @@ export function verifyUserToken(token: string | undefined | null): TokenCheck {
     const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as jwt.JwtPayload;
     const userId = typeof payload.sub === 'string' ? payload.sub : undefined;
     if (!userId) return { ok: false, code: 'TOKEN_INVALID' };
-    return { ok: true, userId };
+    return { ok: true, userId, tokenVersion: Number(payload.tv) || 0 };
   } catch (e: any) {
     return { ok: false, code: e?.name === 'TokenExpiredError' ? 'TOKEN_EXPIRED' : 'TOKEN_INVALID' };
   }
@@ -84,8 +93,57 @@ declare global {
   }
 }
 
+// ─── Session checks ───────────────────────────────────────────────────────────
+
+export interface AccountState {
+  exists: boolean;
+  status: string | null;
+  tokenVersion: number;
+}
+
+/** Returns the account's state, or null when unknown (database offline). Set by the server at startup. */
+let accountStateLookup: ((userId: string) => Promise<AccountState | null>) | null = null;
+
+export function setAccountStateLookup(fn: (userId: string) => Promise<AccountState | null>) {
+  accountStateLookup = fn;
+}
+
+export function accountBlockedMessage(status: string): string {
+  return status === 'banned'
+    ? 'This account has been banned. Contact support if you think this is a mistake.'
+    : 'This account is suspended. Contact support if you think this is a mistake.';
+}
+
+export type SessionRejection = { status: 401 | 403; code: string; error: string };
+
 /**
- * Requires a valid backend JWT. Sets req.userId from the token.
+ * Checks a verified token against the account: deleted accounts and revoked
+ * sessions get 401 (sign in again), suspended or banned accounts 403.
+ * When the state cannot be read (database offline) the token is accepted,
+ * as before: these are account controls, and an outage must not sign
+ * everyone out.
+ */
+export async function checkSession(check: { userId: string; tokenVersion: number }): Promise<SessionRejection | null> {
+  if (!accountStateLookup) return null;
+  let state: AccountState | null;
+  try {
+    state = await accountStateLookup(check.userId);
+  } catch {
+    return null;
+  }
+  if (!state) return null;
+  if (!state.exists) return { status: 401, code: 'ACCOUNT_DELETED', error: 'This account no longer exists.' };
+  if (state.tokenVersion > check.tokenVersion) {
+    return { status: 401, code: 'TOKEN_REVOKED', error: 'Your session has ended. Please log in again.' };
+  }
+  if (state.status && state.status !== 'active') {
+    return { status: 403, code: 'ACCOUNT_' + state.status.toUpperCase(), error: accountBlockedMessage(state.status) };
+  }
+  return null;
+}
+
+/**
+ * Requires a valid backend JWT for a live account. Sets req.userId from the token.
  * If the client also sends a userId (legacy bodies/queries), it must match
  * the token identity — otherwise 403 (impersonation attempt).
  */
@@ -99,40 +157,21 @@ export function requireAuth(req: express.Request, res: express.Response, next: e
   if (claimed !== undefined && claimed !== null && claimed !== '' && String(claimed) !== check.userId) {
     return res.status(403).json({ error: 'You can only act as yourself.', code: 'IDENTITY_MISMATCH' });
   }
-  req.userId = check.userId;
-  if (!accountStatusLookup) return next();
-  // Suspended or banned accounts keep a valid token but may not act.
-  accountStatusLookup(check.userId).then(
-    (status) => {
-      if (status && status !== 'active') {
-        return res.status(403).json({ error: accountBlockedMessage(status), code: 'ACCOUNT_' + status.toUpperCase() });
-      }
-      next();
-    },
-    () => next() // status is a moderation control; never lock everyone out on a lookup error
-  );
+  checkSession(check).then((rejected) => {
+    if (rejected) return res.status(rejected.status).json({ error: rejected.error, code: rejected.code });
+    req.userId = check.userId;
+    next();
+  });
 }
 
-// ─── Account status ───────────────────────────────────────────────────────────
-
-/** Returns 'active' | 'suspended' | 'banned', or null when unknown. Set by the server at startup. */
-let accountStatusLookup: ((userId: string) => Promise<string | null>) | null = null;
-
-export function setAccountStatusLookup(fn: (userId: string) => Promise<string | null>) {
-  accountStatusLookup = fn;
-}
-
-export function accountBlockedMessage(status: string): string {
-  return status === 'banned'
-    ? 'This account has been banned. Contact support if you think this is a mistake.'
-    : 'This account is suspended. Contact support if you think this is a mistake.';
-}
-
-/** Sets req.userId when a valid token is present; never rejects. */
+/** Sets req.userId when a valid token for a live session is present; never rejects. */
 export function optionalAuth(req: express.Request, _res: express.Response, next: express.NextFunction) {
   const check = verifyUserToken(bearer(req));
-  if (check.ok) req.userId = check.userId;
-  next();
+  if (!check.ok) return next();
+  checkSession(check).then((rejected) => {
+    if (!rejected) req.userId = check.userId;
+    next();
+  });
 }
 
 // Admin access lives in ./admin/adminAuth.ts: individual accounts with roles and
@@ -193,9 +232,19 @@ export async function createFirebaseCustomToken(userId: string): Promise<string>
   return getFirebaseApp().auth().createCustomToken(userId);
 }
 
-/** Socket.IO handshake auth: returns the verified user id or null. */
-export function socketUserId(handshakeAuth: any): string | null {
+/** Socket.IO handshake auth: the verified user id (null for spectators), or why the session was refused. */
+export async function socketSession(handshakeAuth: any): Promise<{ userId: string | null; rejected?: SessionRejection }> {
   const token = handshakeAuth && typeof handshakeAuth.token === 'string' ? handshakeAuth.token : null;
   const check = verifyUserToken(token);
-  return check.ok ? check.userId : null;
+  if (!check.ok) return { userId: null };
+  const rejected = await checkSession(check);
+  return rejected ? { userId: null, rejected } : { userId: check.userId };
+}
+
+/** Deletes every Storage object under a prefix (account deletion). Requires Firebase Admin credentials. */
+export async function deleteStoragePrefix(bucket: string, prefix: string): Promise<void> {
+  if (!prefix || !prefix.endsWith('/') || prefix.split('/').filter(Boolean).length < 2) {
+    throw new Error('Refusing to delete an unscoped storage prefix.');
+  }
+  await getFirebaseApp().storage().bucket(bucket).deleteFiles({ prefix, force: true });
 }

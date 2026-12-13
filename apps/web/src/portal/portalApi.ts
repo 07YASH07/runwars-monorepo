@@ -187,9 +187,9 @@ const q = (cursor: string | null, limit: number) =>
 
 export const authApi = {
   login: (email: string, password: string) =>
-    request<AuthResponse>('POST', '/api/auth/login', { body: { email, password } }),
+    request<AuthResponse>('POST', '/api/auth/login', { body: { email, password, client: 'web' } }),
   register: (body: { email: string; password: string; displayName: string; characterType: string; color: string }) =>
-    request<AuthResponse>('POST', '/api/auth/register', { body }),
+    request<AuthResponse>('POST', '/api/auth/register', { body: { ...body, client: 'web' } }),
   me: (token: string, signal?: AbortSignal) => request<{ user: SessionUser }>('GET', '/api/auth/me', { token, signal }),
 };
 
@@ -253,6 +253,15 @@ export function portalApi(token: string) {
       }
       return request<Achievement[]>('GET', `/api/profile/${encodeURIComponent(userId)}/achievements`, { token, signal });
     },
+    /** Returns a fresh token for this browser; other devices are signed out. */
+    changePassword: (currentPassword: string, newPassword: string) =>
+      request<{ token: string; otherSessionsSignedOut: boolean }>('POST', '/api/auth/change-password', {
+        token,
+        body: { currentPassword, newPassword, client: 'web' },
+      }),
+    logoutAll: () => request<{ success: boolean }>('POST', '/api/auth/logout-all', { token }),
+    deleteAccount: (password: string) =>
+      request<{ deleted: boolean }>('POST', '/api/me/delete-account', { token, body: { confirm: 'DELETE', password } }),
     updateProfile: (body: { displayName?: string; bio?: string; characterType?: string; color?: string }) =>
       request<{ success: boolean }>('POST', '/api/profile/update', { token, body }),
   };

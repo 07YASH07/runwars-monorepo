@@ -53,6 +53,13 @@ interface LocalDbData {
   followers: { follower_id: string; following_id: string }[];
 }
 
+/**
+ * Password hash that older versions of this file seeded into new local stores.
+ * It is public (it was in source control), so it is refused at login wherever
+ * it appears: an existing local store, or a database copied from one.
+ */
+export const PUBLIC_SEED_PASSWORD_HASH = '$2a$10$wTqg.oFfOomjV856tF3Jt.63f00M2HkJZ0Q1K1Yf4cT/hX8y8jC0m';
+
 // LOCAL_DB_DIR lets tests use an isolated store instead of the repo's data/.
 const DATA_DIR = process.env.LOCAL_DB_DIR || path.join(__dirname, '../../../data');
 const DB_FILE = path.join(DATA_DIR, 'local-db.json');
@@ -89,7 +96,7 @@ class LocalStore {
           this.territories.set(t.id, t);
         }
         for (const f of data.followers || []) {
-          this.followers.add(`${f.follower_id}_${f.following_id}`);
+          this.followers.add(`${f.follower_id}|${f.following_id}`);
         }
         console.log(`📦 [LocalStore] Loaded ${this.users.size} users, ${this.runs.length} runs, ${this.posts.length} posts from local persistence.`);
       } else {
@@ -104,14 +111,14 @@ class LocalStore {
   }
 
   private seedInitialData() {
-    // Seed default admin and demo user
+    // Seed demo profiles for an empty local store. They have no password, so nobody
+    // can sign in as them (a hash published in source would be a shared credential).
     const adminUser: LocalUser = {
       id: 'usr_admin',
       email: 'admin@strideclash.com',
       display_name: 'Admin Strider',
       character_type: 'warrior',
       color: '#00BFFF',
-      password_hash: '$2a$10$wTqg.oFfOomjV856tF3Jt.63f00M2HkJZ0Q1K1Yf4cT/hX8y8jC0m', // admin123
       coins: 1000,
       bio: 'Master of the StrideClash Arena',
       created_at: new Date().toISOString()
@@ -122,7 +129,6 @@ class LocalStore {
       display_name: 'SpeedDemon',
       character_type: 'scout',
       color: '#FF2A55',
-      password_hash: '$2a$10$wTqg.oFfOomjV856tF3Jt.63f00M2HkJZ0Q1K1Yf4cT/hX8y8jC0m', // admin123
       coins: 500,
       bio: 'Fastest runner in Sector 7',
       created_at: new Date().toISOString()
@@ -156,7 +162,7 @@ class LocalStore {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
       const followersList = Array.from(this.followers).map(pair => {
-        const [follower_id, following_id] = pair.split('_');
+        const [follower_id, following_id] = pair.split('|');
         return { follower_id, following_id };
       });
       const data: LocalDbData = {
@@ -231,6 +237,28 @@ class LocalStore {
     return existing;
   }
 
+  public setPasswordHash(userId: string, passwordHash: string): void {
+    const u = this.users.get(userId);
+    if (!u) return;
+    u.password_hash = passwordHash;
+    this.saveUser(u);
+  }
+
+  /** Removes an account and everything it owns from the offline mirror (account deletion). */
+  public removeUser(userId: string): void {
+    const u = this.users.get(userId);
+    this.users.delete(userId);
+    if (u?.email) this.usersByEmail.delete(u.email.toLowerCase().trim());
+    this.runs = this.runs.filter((r) => r.user_id !== userId);
+    this.posts = this.posts.filter((p) => p.user_id !== userId);
+    for (const [id, t] of this.territories) if (t.userId === userId) this.territories.delete(id);
+    for (const pair of Array.from(this.followers)) {
+      const [followerId, followingId] = pair.split('|');
+      if (followerId === userId || followingId === userId) this.followers.delete(pair);
+    }
+    this.persist();
+  }
+
   public addRun(run: Omit<LocalRun, 'id'>): LocalRun {
     const newRun: LocalRun = {
       ...run,
@@ -296,19 +324,19 @@ class LocalStore {
   }
 
   public follow(followerId: string, followingId: string): void {
-    this.followers.add(`${followerId}_${followingId}`);
+    this.followers.add(`${followerId}|${followingId}`);
     this.persist();
   }
 
   public unfollow(followerId: string, followingId: string): void {
-    this.followers.delete(`${followerId}_${followingId}`);
+    this.followers.delete(`${followerId}|${followingId}`);
     this.persist();
   }
 
   public getFollowers(userId: string): any[] {
     const result: any[] = [];
     for (const pair of this.followers) {
-      const [followerId, followingId] = pair.split('_');
+      const [followerId, followingId] = pair.split('|');
       if (followingId === userId) {
         const u = this.getUserById(followerId);
         if (u) result.push({ id: u.id, display_name: u.display_name, avatar_url: u.avatar_url, character_type: u.character_type, color: u.color, bio: u.bio });
@@ -320,7 +348,7 @@ class LocalStore {
   public getFollowing(userId: string): any[] {
     const result: any[] = [];
     for (const pair of this.followers) {
-      const [followerId, followingId] = pair.split('_');
+      const [followerId, followingId] = pair.split('|');
       if (followerId === userId) {
         const u = this.getUserById(followingId);
         if (u) result.push({ id: u.id, display_name: u.display_name, avatar_url: u.avatar_url, character_type: u.character_type, color: u.color, bio: u.bio });

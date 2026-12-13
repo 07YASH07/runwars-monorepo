@@ -177,9 +177,9 @@ export async function startBackgroundTracking(): Promise<void> {
       timeInterval: 2000,
       distanceInterval: 5,
       foregroundService: {
-        notificationTitle: 'RunWars Tracking Active',
+        notificationTitle: 'StrideClash Tracking Active',
         notificationBody: 'Conquering territory in the background...',
-        notificationColor: '#FF4D4D',
+        notificationColor: '#22C55E',
       },
       pausesUpdatesAutomatically: false,
     });

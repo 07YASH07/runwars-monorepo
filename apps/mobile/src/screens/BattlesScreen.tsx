@@ -10,7 +10,7 @@
  * - Active invasion warnings from Socket.IO events (`territory:stolen`, `pvp:warning`)
  * - Battle results from Socket.IO `conflict:resolved` (server-decided)
  */
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -62,8 +62,44 @@ export default function BattlesScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [battleHistory, setBattleHistory] = useState<BattleEvent[]>([]);
   const [activeInvasions, setActiveInvasions] = useState<BattleEvent[]>([]);
+  const livePlayersRef = useRef(livePlayers);
+  livePlayersRef.current = livePlayers;
 
-  // Real battle events from the server (kept for this app session).
+  const fetchBattleHistory = useCallback(async () => {
+    if (!user?.uid) return;
+    try {
+      const res = await apiFetch('/api/me/battles?limit=30');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.available && Array.isArray(data.items)) {
+        const mapped: BattleEvent[] = data.items.map((b: any) => ({
+          id: `db_${b.id}`,
+          type: b.i_won ? 'won' : 'lost',
+          playerName: b.opponent_name || 'Rival runner',
+          playerColor: b.i_won ? COLORS.neonGreen : COLORS.crimson,
+          areaSqm: typeof b.my_zone_area === 'number' ? b.my_zone_area : null,
+          timestamp: b.created_at
+            ? new Date(b.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : '',
+        }));
+        setBattleHistory((prev) => {
+          const seen = new Set(mapped.map((m) => m.id));
+          const liveOnly = prev.filter((p) => !seen.has(p.id));
+          return [...liveOnly, ...mapped];
+        });
+      }
+    } catch {
+      // keep live session events if offline
+    } finally {
+      setRefreshing(false);
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    fetchBattleHistory();
+  }, [fetchBattleHistory]);
+
+  // Real battle events from the server (merged with persisted history).
   useEffect(() => {
     const now = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const onStolen = (data: { byPlayerName: string; byPlayerColor: string; area?: number }) => {
@@ -77,19 +113,23 @@ export default function BattlesScreen() {
       };
       setActiveInvasions((prev) => [evt, ...prev]);
     };
-    const onResolved = (r: { winnerId: string; loserId: string; winnerDistance: number; loserDistance: number }) => {
+    const onResolved = (r: { battleId?: number | null; winnerId: string; loserId: string; winnerDistance: number; loserDistance: number }) => {
       if (!user?.uid || (r.winnerId !== user.uid && r.loserId !== user.uid)) return;
       const won = r.winnerId === user.uid;
       const rivalId = won ? r.loserId : r.winnerId;
-      const rival = livePlayers.find(p => p.userId === rivalId);
-      setBattleHistory((prev) => [{
-        id: 'battle_' + Date.now(),
-        type: won ? 'won' : 'lost',
-        playerName: rival?.displayName || 'Rival runner',
-        playerColor: rival?.color || COLORS.crimson,
-        areaSqm: null,
-        timestamp: now(),
-      }, ...prev]);
+      const rival = livePlayersRef.current.find(p => p.userId === rivalId);
+      const id = r.battleId ? `db_${r.battleId}` : 'battle_' + Date.now();
+      setBattleHistory((prev) => {
+        if (prev.some((e) => e.id === id)) return prev;
+        return [{
+          id,
+          type: won ? 'won' : 'lost',
+          playerName: rival?.displayName || 'Rival runner',
+          playerColor: rival?.color || COLORS.crimson,
+          areaSqm: null,
+          timestamp: now(),
+        }, ...prev];
+      });
     };
     socketService.onEvent('territory:stolen', onStolen);
     socketService.onEvent('conflict:resolved', onResolved);
@@ -97,7 +137,7 @@ export default function BattlesScreen() {
       socketService.offEvent('territory:stolen', onStolen);
       socketService.offEvent('conflict:resolved', onResolved);
     };
-  }, [socketService, user?.uid, livePlayers]);
+  }, [socketService, user?.uid]);
 
   // Split territories into My Sectors vs Rival Sectors
   const myTerritories = useMemo(() => {
@@ -383,12 +423,22 @@ export default function BattlesScreen() {
           renderItem={renderHistoryItem}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                fetchBattleHistory();
+              }}
+              tintColor={COLORS.neonGreen}
+            />
+          }
           ListEmptyComponent={
             <View style={styles.emptyContainer}>
               <Text style={styles.emptyIcon}>📜</Text>
               <Text style={styles.emptyTitle}>BATTLE LOG IS CLEAR</Text>
               <Text style={styles.emptyDesc}>
-                Battles you win or lose while the app is open appear here.
+                No recorded territory battles yet. Challenge rival turf to start a clash.
               </Text>
             </View>
           }

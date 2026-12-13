@@ -1,9 +1,11 @@
 import * as TaskManager from 'expo-task-manager';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { socketService } from './SocketService';
 import { DeviceEventEmitter } from 'react-native';
 import type { GeoPoint } from '@runwars/shared';
 
 export const BACKGROUND_LOCATION_TASK = 'BACKGROUND_LOCATION_TASK';
+const BG_POINTS_STORAGE_KEY = '@strideclash:bgPoints:v1';
 
 // Local temporary array to hold points collected during background session
 let backgroundPoints: GeoPoint[] = [];
@@ -12,8 +14,28 @@ export function getBackgroundPoints(): GeoPoint[] {
   return backgroundPoints;
 }
 
+export async function loadPersistedBackgroundPoints(): Promise<GeoPoint[]> {
+  try {
+    const raw = await AsyncStorage.getItem(BG_POINTS_STORAGE_KEY);
+    if (!raw) return backgroundPoints;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const merged = [...parsed, ...backgroundPoints];
+      const byTs = new Map<number, GeoPoint>();
+      for (const p of merged) {
+        if (p && typeof p.latitude === 'number' && typeof p.longitude === 'number' && typeof p.timestamp === 'number') {
+          byTs.set(p.timestamp, p);
+        }
+      }
+      return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+    }
+  } catch {}
+  return backgroundPoints;
+}
+
 export function clearBackgroundPoints() {
   backgroundPoints = [];
+  AsyncStorage.removeItem(BG_POINTS_STORAGE_KEY).catch(() => {});
 }
 
 TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async ({ data, error }) => {
@@ -40,6 +62,10 @@ TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async ({ data, error }) => {
       : 0;
 
     backgroundPoints.push(...newPoints);
+    if (backgroundPoints.length > 5000) {
+      backgroundPoints = backgroundPoints.slice(-5000);
+    }
+    AsyncStorage.setItem(BG_POINTS_STORAGE_KEY, JSON.stringify(backgroundPoints)).catch(() => {});
 
     // Broadcast to active screen listeners
     DeviceEventEmitter.emit('backgroundLocationUpdate', {

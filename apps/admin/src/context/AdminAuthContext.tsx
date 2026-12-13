@@ -39,6 +39,16 @@ function readSession(): Session | null {
   }
 }
 
+/** Token currently stored for this tab (ignores expiry), used to drop responses for a session that was replaced. */
+function storedToken(): string | null {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(KEY) || 'null');
+    return s && typeof s.token === 'string' ? s.token : null;
+  } catch {
+    return null;
+  }
+}
+
 export function AdminAuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(() => readSession());
 
@@ -54,14 +64,23 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const s = readSession();
     if (!s) return;
+    // If someone signs out and another admin signs in before this answers, the answer is
+    // about the old session: never let it overwrite (or clear) the new one.
     adminRequest<{ admin: AdminProfile }>('GET', '/api/admin/session', { token: s.token }).then(
-      (r) => apply({ ...s, admin: r.admin }),
-      () => apply(null)
+      (r) => {
+        if (storedToken() === s.token) apply({ ...s, admin: r.admin });
+      },
+      () => {
+        if (storedToken() === s.token) apply(null);
+      }
     );
   }, [apply]);
 
   useEffect(() => {
-    const onUnauthorized = () => apply(null);
+    const onUnauthorized = (e: Event) => {
+      const refused = (e as CustomEvent<{ token?: string }>).detail?.token;
+      if (!refused || storedToken() === refused) apply(null);
+    };
     window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
   }, [apply]);
@@ -72,8 +91,12 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
     const ms = Math.max(5_000, Date.parse(session.expiresAt) - Date.now() - 2 * 60_000);
     const t = setTimeout(() => {
       adminRequest<{ token: string; expiresAt: string }>('POST', '/api/admin/session/refresh', { token: session.token }).then(
-        (r) => apply({ ...session, token: r.token, expiresAt: r.expiresAt }),
-        () => apply(null) // past the 8-hour limit or access removed: sign in again
+        (r) => {
+          if (storedToken() === session.token) apply({ ...session, token: r.token, expiresAt: r.expiresAt });
+        },
+        () => {
+          if (storedToken() === session.token) apply(null); // past the 8-hour limit or access removed
+        }
       );
     }, ms);
     return () => clearTimeout(t);

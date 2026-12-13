@@ -37,10 +37,10 @@ Missing for the blueprint: roles, account status, audit logs, reports, persisted
 | A1 | `GET /territories` returns **~6 MB**: 11 owners have **base64 data-URI avatars** stored in `users.avatar_url`, repeated in every territory row | Slow map load on mobile data; heavy Render bandwidth |
 | A2 | **9 of 13 territory owners have `mock-user-*` ids** | Unverified whether these are test data or real players from an older login flow (some have real-looking names and activity). Shown unchanged on the website until the owner decides |
 | A3 | Admin auth is **one shared secret** stored in browser `localStorage`; no per-admin identity, no roles, no audit log. `ADMIN_SECRET_KEY` not set, so the admin API is currently disabled (safe) | Blocks RBAC/audit requirements |
-| A4 | `app.use(cors())` allows any origin; **no rate limiting**, no security headers (helmet) | Brute-force on `/api/auth/login`, scraping |
+| A4 | `app.use(cors())` allows any origin; **no rate limiting**, no security headers (helmet) | Brute-force on `/api/auth/login`, scraping — **fixed locally in Phase 9** (allow-list active once `CORS_ORIGINS` is set) |
 | A5 | Battles are **not persisted** — results exist only as Socket.IO events; winner decided by lifetime distance | No battle history, disputes or admin review possible |
 | A6 | Website calls `POST /register-tester`, which **does not exist**; website/admin aren't deployed | Broken signup form |
-| A7 | No account deletion endpoint | Play Store policy + privacy requirement |
+| A7 | No account deletion endpoint | Play Store policy + privacy requirement — **fixed locally in Phase 9** (website; Android needs an app update) |
 | A8 | `server.ts` is a 2,500-line monolith | Every new feature increases risk; needs modularisation before large additions |
 | A9 | Release APK signed with the **public debug keystore** | Anyone can sign a lookalike update |
 | A10 | Root `backend/` folder and `friends` table are dead | Confusion; must not be revived |
@@ -76,7 +76,7 @@ packages/
 | 6 | `battles` (+ participants, result, evidence), `territory_captures` (history), `runs.verification_status`, `runs.flags`, `runs.duration_s`, `territories.bbox_*` indexes |
 | 7 | `reports` (target type/id, reporter, reason, status, resolver), `moderation_actions` |
 | 8 | `xp_events` (+ `users.xp`, `users.level` derived), `seasons`, `season_standings`, `achievements` catalogue + `user_achievements`, `notifications` (in-app inbox) |
-| 9 | `support_tickets` (+ messages, assignee), `account_deletion_requests` |
+| 9 | `users.token_version`, `users.password_changed_at`, `account_deletion_requests` (built: `migrate-v11-security.sql`); `support_tickets` deferred (see §4) |
 | Later | `clubs`, `club_members`, `challenges`, `tournaments`, `tournament_entries`; monetisation tables only when you approve payments |
 
 Indexes and pagination (keyset on `created_at,id`) ship with each table. Migrations are numbered SQL files in `apps/backend/src/db/`, idempotent, tested on the isolated Postgres before production.
@@ -101,7 +101,7 @@ Indexes and pagination (keyset on `created_at,id`) ship with each table. Migrati
 | **6 — User/run/territory/battle mgmt** ✅ built locally; v8 migration awaits approval | Suspend/ban with reasons, run review + flags, territory map/edit/history, battle history/disputes | Existing user inspector, run anti-cheat | Battles persisted (fixes A5) | Migration (Phase 6 objects) |
 | **7 — Community & moderation** ✅ built locally (website reporting; Android Report button awaits approval); v9 migration awaits approval | Reports, content removal, moderation history; user-side "report" in app & web | Existing posts/comments | Report flow + moderation queue | Migration; small mobile update |
 | **8 — Rankings, XP, achievements, notifications** ✅ built locally (website + admin; Android display needs an app release); v10 migration and XP backfill await approval | Weekly/monthly/seasonal ranks, XP/levels, streaks, achievement catalogue, in-app notifications, push campaigns with targeting + history | Existing leaderboard, 3 achievements, push broadcaster | Mobile + web UI for each | Migration; mobile release |
-| **9 — Security & testing** | Rate limiting, helmet, CORS allow-list, validation (zod), upload checks, session expiry, secure account deletion, release keystore (A9) | Existing auth, Storage rules | Pen-test checklist; integration tests per module | Deploy Storage rules; new keystore = reinstall for testers |
+| **9 — Security & testing** ✅ built locally (release keystore and support tickets deferred, see §4); v11 migration awaits approval | Rate limiting, helmet, CORS allow-list, validation (zod), upload checks, session expiry, secure account deletion, release keystore (A9) | Existing auth, Storage rules | Pen-test checklist (`docs/SECURITY_CHECKLIST.md`); integration tests per module | Deploy Storage rules; new keystore = reinstall for testers; set `CORS_ORIGINS` |
 | **10 — Production readiness** | Monitoring, backups, staging service, runbooks | — | Staging Render service + separate DB for pre-release testing | New Render services |
 | **Later** | Clubs, team battles, tournaments, DMs/group chat, events, monetisation infrastructure (inactive) | — | Designed behind feature flags | Payments only with explicit approval |
 
@@ -116,3 +116,9 @@ Every phase ends with: completed work, files changed, APIs created/modified, tes
 4. **Hosting:** separate Render Static Sites for `web` and `admin` (recommended) vs serving them from the API service.
 5. **First Super Admin:** which account gets the role in Phase 4.
 6. **Approval to run each phase's additive migration** on the Supabase production DB (tested first on an isolated DB).
+7. **Phase 9 — v11 migration** (`migrate-v11-security.sql`): session revocation ("sign out everywhere", password change) and account deletion records. Deletion itself works without it.
+8. **Phase 9 — `CORS_ORIGINS`:** the website and admin origins to allow once they are hosted (unset = open, as today).
+9. **Phase 9 — photo removal on account deletion:** turn on `ACCOUNT_DELETION_STORAGE_PURGE=1` (needs `FIREBASE_SERVICE_ACCOUNT_JSON`; test on a staging bucket first), or commit to removing photos by hand within 30 days as the deletion page says.
+10. **Phase 9 — release keystore (A9):** not done (Android work was out of scope this round). Needs a new upload key, Play App Signing, and testers reinstalling once.
+11. **Phase 9 — support tickets:** listed in §2.1 but not in the Phase 9 scope row; deferred to a later phase unless you want them next.
+12. **Phase 9 — `firebase-admin` 13 → 14:** the remaining moderate advisories (Google Cloud SDK chain) need this major upgrade; test Google sign-in and photo uploads on staging first.

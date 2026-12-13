@@ -49,7 +49,8 @@ export async function adminRequest<T>(
   if (!res.ok) {
     // Expired session, or the role/account was revoked since sign-in: end the session.
     if (opts.token && (res.status === 401 || data?.code === 'ADMIN_ACCESS_REVOKED')) {
-      window.dispatchEvent(new Event(ADMIN_UNAUTHORIZED_EVENT));
+      // Names the refused token so a late answer for an old session cannot end a newer one.
+      window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT, { detail: { token: opts.token } }));
     }
     throw new AdminApiError(data?.error || `Request failed (${res.status})`, res.status, data?.code);
   }

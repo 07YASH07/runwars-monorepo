@@ -64,7 +64,7 @@ export function Layout() {
                 <NavLink to="/app" className="site-nav__link">
                   My portal
                 </NavLink>
-                <button type="button" className={buttonClass('ghost', 'sm')} onClick={logout}>
+                <button type="button" className={buttonClass('ghost', 'sm')} onClick={() => logout()}>
                   Log out
                 </button>
               </>

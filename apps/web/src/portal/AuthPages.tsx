@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { Button, Card, Notice, SIGNUP_CLASSES, Section, runnerClasses, territoryColors } from '@strideclash/ui';
 import { usePageTitle } from '../components/Layout';
-import { safeNext, useAuth } from './auth';
+import { clearSignOutIntent, readSignOutIntent, safeNext, useAuth } from './auth';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -20,6 +20,9 @@ export function LoginPage() {
   const { status, login } = useAuth();
   const [params] = useSearchParams();
   const navigate = useNavigate();
+  // Set by the app itself when it signs the user out (e.g. "sign out everywhere"), never from the URL.
+  const [notice] = useState(() => readSignOutIntent()?.notice ?? null);
+  useEffect(() => clearSignOutIntent(), []);
   const next = safeNext(params.get('next'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -47,6 +50,11 @@ export function LoginPage() {
   return (
     <AuthCard title="Log in" lead="Use the same email and password as the StrideClash app.">
       <form onSubmit={submit} noValidate>
+        {notice && !error && (
+          <div style={{ marginBottom: 16 }} role="status">
+            <Notice>{notice}</Notice>
+          </div>
+        )}
         {error && (
           <div style={{ marginBottom: 16 }}>
             <Notice tone="error">{error}</Notice>

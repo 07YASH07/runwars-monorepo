@@ -1,8 +1,10 @@
+import { useEffect } from 'react';
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Notice, Section } from '@strideclash/ui';
 import { config } from '../config';
 import { usePageTitle } from '../components/Layout';
+import { clearSignOutIntent } from '../portal/auth';
 
 const LAST_UPDATED = '15 November 2026';
 
@@ -91,7 +93,7 @@ export function Privacy() {
         <li>You can edit your profile and delete your posts and comments in the app at any time.</li>
         <li>You can turn off notifications and location access in your phone’s settings.</li>
         <li>
-          You can ask us to delete your account and data — see <Link to="/delete-account">account deletion</Link>.
+          You can delete your account and data yourself — see <Link to="/delete-account">account deletion</Link>.
         </li>
       </ul>
 
@@ -147,26 +149,56 @@ export function DeleteAccount() {
   return (
     <Section level={1} eyebrow="Your data" title="Delete your StrideClash account">
       <div className="prose">
+        <h2>How to delete your account</h2>
+        <p>
+          <Link to="/login?next=%2Fapp%2Fsettings">Log in on this website</Link> and open <strong>Settings → Security →
+          Delete account</strong>. You confirm with your password and by typing DELETE. Deletion happens immediately and
+          cannot be undone.
+        </p>
+        <Notice tone="warning" title="Accounts that use Google sign-in">
+          The website does not support Google sign-in yet, and deletion from inside the Android app arrives with the next
+          app update. Until then, <ContactLine /> from the email address on your account and we will delete it for you.
+        </Notice>
+
         <h2>What deletion removes</h2>
         <p>
-          Deleting your account permanently removes your profile, photos, recorded activities and routes, zones, posts,
-          comments, likes and follows. Zones you held disappear from the map and you are removed from leaderboards.
+          Your profile, recorded activities and routes, zones, posts (including other people’s comments and likes on
+          them), your comments, likes and follows, your XP, achievements, notifications and season results. Zones you
+          held disappear from the map and you are removed from leaderboards. Every device signed in to your account is
+          signed out.
+        </p>
+        <p>
+          Photos you uploaded (avatar, cover and post photos) are deleted from our photo storage. When that cannot happen
+          automatically, our team removes them within 30 days.
         </p>
 
-        <h2>How to request deletion</h2>
-        <Notice tone="warning" title="In-app deletion is not available yet">
-          Self-service account deletion is being added to the app. Until it is available, requests are handled by our
-          team.
-        </Notice>
-        <p style={{ marginTop: 16 }}>
-          To request deletion, <ContactLine /> from the email address on your account and include your display name.
-          We will confirm the request with you before anything is deleted.
+        <h2>What we keep</h2>
+        <p>
+          Some records involve other players or our safety work, so they are kept without your profile: battles you took
+          part in (so your opponent keeps their history; the outline of your zone is erased), reports and moderation
+          decisions, and our staff audit log. They refer to your account only by an internal id. We also keep a record
+          that the account was deleted, with no email or name in it.
         </p>
 
         <h2>Before you go</h2>
         <p>
-          You can also just delete individual posts or comments in the app, or turn off location access and
-          notifications in your phone’s settings, without closing your account.
+          You can also just delete individual posts or comments, sign out of every device from Settings, or turn off
+          location access and notifications in your phone’s settings, without closing your account.
+        </p>
+      </div>
+    </Section>
+  );
+}
+
+export function AccountDeleted() {
+  usePageTitle('Account deleted');
+  useEffect(() => clearSignOutIntent(), []);
+  return (
+    <Section level={1} eyebrow="Your data" title="Your account has been deleted">
+      <div className="prose">
+        <p role="status">Your StrideClash account and its data have been permanently deleted, and every device has been signed out.</p>
+        <p>
+          Thanks for running with us. <Link to="/">Back to the home page</Link>
         </p>
       </div>
     </Section>

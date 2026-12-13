@@ -808,6 +808,35 @@ main:focus {
   margin: 0 0 8px;
 }
 
+.portal__h3 {
+  font-size: 16px;
+  margin: 0 0 12px;
+}
+
+.settings-block {
+  margin-top: 28px;
+  padding-top: 24px;
+  border-top: 1px solid var(--sc-border);
+}
+
+.settings-block--danger .portal__h3 {
+  color: var(--sc-danger);
+}
+
+.settings-msg {
+  margin-bottom: 16px;
+}
+
+.sc-btn.btn-danger {
+  background: var(--sc-danger);
+  border-color: var(--sc-danger);
+  color: var(--sc-text-inverse);
+}
+
+.sc-btn.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
 .settings-dl dt {
   font-weight: 700;
   font-size: 14px;

@@ -9,7 +9,7 @@
  * - Sticky bottom player rank card with gap-to-next-rank indicator
  * - Auto-refreshes when new territory is claimed
  */
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -76,11 +76,16 @@ export default function LeaderboardScreen() {
     }
   }, [activity, metric, scope]);
 
+  const territoriesMounted = useRef(false);
   useEffect(() => {
     fetchLeaderboard();
   }, [fetchLeaderboard]);
 
   useEffect(() => {
+    if (!territoriesMounted.current) {
+      territoriesMounted.current = true;
+      return;
+    }
     fetchLeaderboard();
   }, [territories.length]);
 
